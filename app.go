@@ -10,7 +10,7 @@ import (
 
 	"cfe/sound"
 
-	caution "github.com/nullentropy/caution/go"
+	caution "github.com/nullentropy/caution"
 )
 
 const helpText = `CFE DIRECTIVES

@@ -11,7 +11,7 @@ import (
 
 	"cfe/sound"
 
-	caution "github.com/nullentropy/caution/go"
+	caution "github.com/nullentropy/caution"
 )
 
 type vec3 [3]float64
