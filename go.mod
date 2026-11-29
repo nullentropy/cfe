@@ -3,7 +3,7 @@ module cfe
 go 1.26
 
 require (
-	github.com/nullentropy/caution v0.34.4
+	github.com/nullentropy/caution v0.39.0
 	golang.org/x/image v0.45.0
 )
 
