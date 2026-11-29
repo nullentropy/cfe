@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -35,37 +36,42 @@ var (
 )
 
 func main() {
-	nativeFlag := flag.Bool("native", false, "open as a desktop window instead of serving HTTP")
-	addr := flag.String("addr", ":8090", `listen address - ":8090" or "unix:/path.sock"`)
+	serve := flag.Bool("serve", false, "serve browsers over HTTP instead of opening a window")
+	addr := flag.String("addr", ":8090", `listen address for -serve: ":8090" or "unix:/path.sock"`)
 	flag.StringVar(&startDir, "root", "", "starting directory (default: your home)")
 	shot := flag.String("shot", "", "headless verification: render offscreen to this PNG and exit")
 	settle := flag.Float64("settle", 2500, "shot mode: ms to run before capturing")
+	shotW := flag.Int("w", 1280, "shot mode: window width")
+	shotH := flag.Int("h", 820, "shot mode: window height")
 	clicks := flag.String("clicks", "", `shot mode: scripted input, "x,y@ms;type:txt@ms;key:cmd+g@ms"`)
 	flag.Parse()
 
 	caution.ServeClient()
 
-	if *nativeFlag || *shot != "" || native.InBundle() {
-		if native.InBundle() {
-			logPanicsTo()
-		}
-		w, h := 1280, 820 // shot mode stays fixed so headless renders are deterministic
-		if *shot == "" {
-			p := loadPrefs()
-			w, h = p.WinW, p.WinH
-		}
-
-		customChrome = true
-		err := native.Run(mount, native.Options{
-			Title: "CFE :: THE GIBSON", W: w, H: h,
-			CustomTitlebar: true, TitlebarStyle: "compact",
-			Shot: *shot, SettleMs: *settle, Clicks: *clicks,
-		})
-		if err != nil {
-			log.Fatal(err)
-		}
-		return
+	if *serve && *shot == "" && !native.InBundle() {
+		log.Printf("cfe on %s", *addr)
+		log.Fatal(caution.Serve(*addr, mount))
 	}
-	log.Printf("CFE on %s - jack in", *addr)
-	log.Fatal(caution.Serve(*addr, mount))
+
+	if native.InBundle() {
+		logPanicsTo()
+	}
+	w, h := *shotW, *shotH // shot mode stays fixed so headless renders are deterministic
+	if *shot == "" {
+		p := loadPrefs()
+		w, h = p.WinW, p.WinH
+	}
+
+	customChrome = true
+	if runtime.GOOS == "darwin" {
+		lightsW = 78
+	}
+	err := native.Run(mount, native.Options{
+		Title: "cfe", W: w, H: h,
+		CustomTitlebar: true, TitlebarStyle: "tall",
+		Shot: *shot, SettleMs: *settle, Clicks: *clicks,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
 }

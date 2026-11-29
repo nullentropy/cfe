@@ -90,17 +90,30 @@ func typeCell(e entry) string {
 	return "FILE"
 }
 
+func kindCell(e entry) string {
+	switch {
+	case e.link:
+		return "Link"
+	case e.dir:
+		return "Folder"
+	}
+	if x := extOf(e); x != "" {
+		return typeCell(e)
+	}
+	return "File"
+}
+
 func human(n int64) string {
 	const unit = 1024
 	if n < unit {
-		return fmt.Sprintf("%dB", n)
+		return fmt.Sprintf("%d B", n)
 	}
 	div, exp := int64(unit), 0
 	for m := n / unit; m >= unit; m /= unit {
 		div *= unit
 		exp++
 	}
-	return fmt.Sprintf("%.1f%c", float64(n)/float64(div), "KMGTPE"[exp])
+	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 func readCap(path string, capN int) ([]byte, bool, error) {

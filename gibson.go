@@ -40,7 +40,7 @@ const (
 	gibCell   = 4.0
 	gibFocal  = 1.55
 	gibMaxTow = 63
-	gibHudTop = 46.0
+	gibHudTop = titlebarH
 	gibHudBot = 84.0
 	gibSlack  = 24.0
 	gibDblMs  = 450 * time.Millisecond
@@ -214,11 +214,8 @@ func (g *gibson) toggle() {
 // chromeAnchor insets the top HUD past the traffic lights under custom chrome,
 // unless fullscreen
 func (g *gibson) chromeAnchor() caution.A {
-	left := 12.0
-	if customChrome && (g.fullscreen == nil || !g.fullscreen()) {
-		left = 84
-	}
-	return caution.A{Left: caution.Px(left), Right: caution.Px(12), Top: caution.Px(0), Bottom: caution.Px(0)}
+	left := 14 + lightsInset(g.fullscreen != nil && g.fullscreen())
+	return caution.A{Left: caution.Px(left), Right: caution.Px(14), Top: caution.Px(0), Bottom: caution.Px(0)}
 }
 
 func (g *gibson) applyChrome() {
@@ -290,9 +287,13 @@ func (g *gibson) enter() {
 			g.nav(filepath.Dir(g.cur()))
 		}),
 		caution.Button("SURFACE").Primary().OnClick(func() { g.exit() }))
-	topHud := caution.Panel().Bg("$titlebar").Border("$edge", 1).H(gibHudTop).WindowDrag().
+	hairline := func(edge caution.A) *caution.Node {
+		edge.Left, edge.Right = caution.Px(0), caution.Px(0)
+		return caution.Panel().Bg("$edgeSoft").H(1).Anchor(edge)
+	}
+	topHud := caution.Panel().Bg("$titlebar").H(gibHudTop).WindowDrag().
 		Anchor(caution.A{Left: caution.Px(0), Top: caution.Px(0), Right: caution.Px(0)}).
-		Kids(g.topRow)
+		Kids(hairline(caution.A{Bottom: caution.Px(0)}), g.topRow)
 	g.cmdField = caution.TextField("").Mono().FontSize(12).Fill(1).
 		Placeholder("type a name to search · next · prev · clear · cd <dir> · up · surface")
 	g.cmdField.OnCommit(func(v string) {
@@ -304,10 +305,10 @@ func (g *gibson) enter() {
 	})
 	g.findLbl = caution.Label("").Mono().FontSize(10).Weight(700).Color("$accent")
 
-	botHud := caution.Panel().Bg("$titlebar").Border("$edge", 1).H(gibHudBot).
+	botHud := caution.Panel().Bg("$titlebar").H(gibHudBot).
 		Anchor(caution.A{Left: caution.Px(0), Bottom: caution.Px(0), Right: caution.Px(0)}).
-		Kids(caution.VStack().Pad(8).Gap(5).Anchor(caution.A{
-			Left: caution.Px(12), Right: caution.Px(12), Top: caution.Px(0), Bottom: caution.Px(0)}).Kids(
+		Kids(hairline(caution.A{Top: caution.Px(0)}), caution.VStack().Pad(10).Gap(6).Align("stretch").Anchor(caution.A{
+			Left: caution.Px(14), Right: caution.Px(14), Top: caution.Px(0), Bottom: caution.Px(0)}).Kids(
 			caution.HStack().Gap(8).Align("center").Kids(
 				caution.Label("FIND>").Mono().FontSize(12).Weight(700).Color("$accent"),
 				g.cmdField,
@@ -318,7 +319,7 @@ func (g *gibson) enter() {
 				caution.Label("DRAG PAN · SCROLL ZOOM · RIGHT-DRAG ORBIT · CLICK TARGETS · 2×CLICK JACKS IN").
 					Mono().FontSize(9).Color("$inkFaint"))))
 
-	g.overlay = caution.Panel().Bg("$bg").Anchor(fullA(0)).
+	g.overlay = caution.Panel().Bg("#000000").Anchor(fullA(0)).
 		Kids(g.scene, g.glass, topHud, botHud, g.nameLbl)
 	g.root.Add(g.overlay)
 	g.refreshHud()

@@ -20,7 +20,7 @@ type prefs struct {
 }
 
 func defaultPrefs() prefs {
-	return prefs{Identity: "KERNEL", CRT: true, Flicker: true, Hidden: false, WinW: 1280, WinH: 820}
+	return prefs{Identity: defaultTheme, CRT: false, Flicker: true, Hidden: false, WinW: 1280, WinH: 820}
 }
 
 func prefsPath() string {
@@ -36,7 +36,9 @@ func loadPrefs() prefs {
 	if data, err := os.ReadFile(prefsPath()); err == nil {
 		_ = json.Unmarshal(data, &p) // a corrupt file just falls back to defaults
 	}
-	if _, ok := themes[p.Identity]; !ok {
+	if t, ok := themeByName(p.Identity); ok {
+		p.Identity = t.Name
+	} else {
 		p.Identity = defaultPrefs().Identity
 	}
 	if p.WinW < 640 {

@@ -13,45 +13,99 @@ import (
 	caution "github.com/nullentropy/caution"
 )
 
-const helpText = `CFE DIRECTIVES
---------------------------------------------------
-  cd <path>        jack into a sector (~, .., relative, absolute)
-  <path>           a bare path that exists works too
-  up | home | root parent / home / filesystem root
-  find <text>      filter the current listing
-  clear            drop the filter
-  hidden           toggle dotfiles in the listing
-  refresh | ls     re-scan the current sector
-  pwd              where am i
-  crt              toggle the tube
-  gibson           fly the sector in 3D (cmd+G)
-                   drag pans, scroll zooms, right-drag
-                   orbits; click targets, double-click
-                   jacks in; the obelisk goes up. cmd+L
-                   opens a prompt: type a name to search
-                   (next/prev to cycle). idle a moment and
-                   the camera drifts - sometimes down the
-                   streets between the towers
-  help | ?         this transmission
+const helpText = `COMMANDS
+  cd <path>          open a folder (~, .., relative or absolute)
+  <path>             typing a folder's path opens it too
+  up, home, root     parent folder, home folder, filesystem root
+  find <text>        filter the current folder
+  clear              drop the filter
+  hidden             show or hide dotfiles
+  refresh, ls        re-read the current folder
+  pwd                show the current path
+  crt                toggle the CRT effect
+  gibson             fly the folder in 3D (⌘G)
+  help, ?            this list
 
-IDENTITIES
---------------------------------------------------
-  kernel | daemon | warden | oracle | ghost
+THEMES
+  graphite, deep, lamp, harbour, ash, atrium, dune, beacon
+  kernel, daemon, warden, oracle, ghost
 
-MOUSE PROTOCOL
---------------------------------------------------
-  OPEN>> / VIEW    enter a directory / scan a file
-  back / forward   the mouse's extra buttons walk history
-  right-click      context directives on the listing
-  column headers   sort; drag dividers to resize
-  sidebar          the map is not the territory
-                   (dotfiles stay off the map)`
+THE GIBSON
+  Drag pans, scroll zooms, right-drag orbits. Click a tower to
+  target it, double-click to jack in; the obelisk goes up a level.
+  ⌘L opens its prompt: type a name to search, next and prev to
+  cycle. Left alone, the camera drifts, and sometimes runs the
+  streets between the towers.
+
+MOUSE
+  Open, View         open a folder or read a file
+  Side buttons       back and forward through history
+  Right-click        more actions on the file list
+  Column headers     sort; drag the dividers to resize
+  Folder tree        dotfiles never appear in the tree`
+
+const (
+	titlebarH  = 66.0
+	contentPad = 12.0
+	dockGap    = 10.0
+	footerH    = 18.0
+	cmdBarH    = 30.0
+	cardHeadH  = 34.0
+	cardInset  = 6.0
+	sidebarW   = 232.0
+	feedH      = 168.0
+
+	typeCaption = 11.0
+	typeBody    = 12.0
+	typeUI      = 13.0
+	typeTitle   = 15.0
+)
+
+const (
+	tierSmall = iota
+	tierNormal
+	tierWide
+)
+
+func tierFor(w float64) int {
+	switch {
+	case w < 860:
+		return tierSmall
+	case w < 1180:
+		return tierNormal
+	}
+	return tierWide
+}
+
+var lightsW float64
+
+func lightsInset(fullscreen bool) float64 {
+	if !customChrome || fullscreen {
+		return 0
+	}
+	return lightsW
+}
 
 func fullA(inset float64) caution.A {
 	return caution.A{
 		Left: caution.Px(inset), Top: caution.Px(inset),
 		Right: caution.Px(inset), Bottom: caution.Px(inset),
 	}
+}
+
+func sans(text string, size float64, color string) *caution.Node {
+	return caution.Label(text).FontSize(size).Color(color)
+}
+
+func mono(text string, size float64, color string) *caution.Node {
+	return caution.Label(text).Mono().FontSize(size).Color(color)
+}
+
+func onoff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
 }
 
 func mount(s *caution.Session) *caution.Node {
@@ -120,18 +174,47 @@ func mount(s *caution.Session) *caution.Node {
 		}
 	}
 
-	s.SetTheme(themes[themeName])
-	s.SetMetrics(metricsCRT)
-	s.SetTitle("CFE :: THE GIBSON")
+	th, _ := themeByName(themeName)
+	useFonts(s)
+	s.SetTheme(th.Tokens)
+	s.SetMetrics(metricsFor(th))
+	s.SetTitle("cfe")
 
-	titleLbl := caution.Label("CFE :: FILE EXPLORER").Mono().FontSize(15).Weight(700).Color("$ink")
-	fullscreen := s.Fullscreen()
-	applyChrome := func() {
-		left := 14.0
-		if customChrome && !fullscreen {
-			left = 84
+	type rounded struct {
+		n     *caution.Node
+		inner bool
+	}
+	var roundeds []rounded
+	round := func(n *caution.Node, inner bool) *caution.Node {
+		roundeds = append(roundeds, rounded{n, inner})
+		r := panelRadius(th)
+		if inner {
+			r = max(0, r-2)
 		}
-		titleLbl.Anchor(caution.A{Left: caution.Px(left), CenterY: caution.Px(0)})
+		return n.Radius(r)
+	}
+
+	card := func(title string, body *caution.Node, head ...*caution.Node) *caution.Node {
+		c := round(caution.Panel().Bg("$panel").Border("$edgeSoft", 1).Clips(), false).Kids(
+			sans(strings.ToUpper(title), typeCaption, "$inkDim").Weight(650).
+				Anchor(caution.A{Left: caution.Px(14), Top: caution.Px(11)}),
+			round(caution.Panel().Bg("$panelInset").Clips(), true).Kids(body.Anchor(fullA(0))).
+				Anchor(caution.A{Left: caution.Px(cardInset), Right: caution.Px(cardInset),
+					Top: caution.Px(cardHeadH), Bottom: caution.Px(cardInset)}),
+		)
+		if len(head) > 0 {
+			c.Add(caution.HStack().Gap(8).Align("center").
+				Anchor(caution.A{Right: caution.Px(12), Top: caution.Px(6)}).H(22).Kids(head...))
+		}
+		return c
+	}
+
+	wordmark := sans("cfe", typeTitle, "$ink").Weight(650)
+	fullscreen := s.Fullscreen()
+	headRow := caution.HStack().Gap(10).Align("center")
+	applyChrome := func() {
+		headRow.Anchor(caution.A{
+			Left: caution.Px(14 + lightsInset(fullscreen)), Right: caution.Px(14), CenterY: caution.Px(0)})
 		if gib != nil {
 			gib.applyChrome()
 		}
@@ -141,34 +224,66 @@ func mount(s *caution.Session) *caution.Node {
 		fullscreen = on
 		applyChrome()
 	})
-	clockLbl := caution.Label(time.Now().Format("15:04:05")).Mono().FontSize(13).Color("$inkDim").
-		Anchor(caution.A{Right: caution.Px(14), Top: caution.Px(8)})
-	dateLbl := caution.Label(strings.ToUpper(time.Now().Format("Mon 02 Jan 2006"))).Mono().FontSize(9).Color("$inkFaint").
-		Anchor(caution.A{Right: caution.Px(14), Bottom: caution.Px(6)})
+	clockLbl := mono(time.Now().Format("15:04"), typeBody, "$inkDim")
+	dateLbl := sans(time.Now().Format("Mon 2 Jan"), typeCaption, "$inkFaint")
+	clockSlot := caution.Panel().W(72).H(32).Clips().Kids(
+		caution.VStack().Gap(1).Align("end").Anchor(caution.A{Right: caution.Px(0), CenterY: caution.Px(0)}).
+			Kids(clockLbl, dateLbl))
 
-	pathLbl := caution.Label("/").Mono().FontSize(12).Color("$ink").Selectable().Fill(1)
-	upBtn := caution.Button("UP").OnClick(func() { nav(filepath.Dir(cur)) })
-	homeBtn := caution.Button("HOME").OnClick(func() { nav(home) })
-	scanBtn := caution.Button("RE-SCAN").OnClick(func() { nav(cur) })
+	pathLbl := mono("/", typeBody, "$ink").Selectable()
+	back := func() {
+		if histIdx > 0 {
+			navigatingHist = true
+			if nav(history[histIdx-1]) {
+				histIdx--
+			}
+			navigatingHist = false
+		}
+	}
+	forward := func() {
+		if histIdx < len(history)-1 {
+			navigatingHist = true
+			if nav(history[histIdx+1]) {
+				histIdx++
+			}
+			navigatingHist = false
+		}
+	}
+	navBtn := func(glyph, tip string, fn func()) *caution.Node {
+		return caution.Button(glyph).Tip(tip).OnClick(fn).W(30)
+	}
+	backBtn := navBtn("‹", "Back (⌘[)", back)
+	fwdBtn := navBtn("›", "Forward (⌘])", forward)
+	upBtn := navBtn("↑", "Up one level (⌘U)", func() { nav(filepath.Dir(cur)) })
+	homeBtn := caution.Button("Home").Tip("Your home folder (⇧⌘G)").OnClick(func() { nav(home) })
+	scanBtn := caution.Button("Refresh").Tip("Re-read this folder (⌘R)").OnClick(func() { nav(cur) })
+	gibBtn := caution.Button("Gibson").Primary().Tip("Fly this folder in 3D (⌘G)").OnClick(func() {
+		if gib != nil {
+			gib.toggle()
+		}
+	})
 
-	statusLbl := caution.Label("BOOTING…").Mono().FontSize(10).Color("$inkDim")
-	countsLbl := caution.Label("").Mono().FontSize(10).Color("$inkFaint")
-	accessLbl := caution.Label("SECURE").Mono().FontSize(10).Weight(700).Color("$inkFaint")
+	statusLbl := mono("", 10.5, "$inkDim")
+	countsLbl := mono("", 10.5, "$inkFaint")
+	accessLbl := mono("", 10.5, "$inkFaint").Weight(650)
 
-	pvName := caution.Label("NO TARGET").Mono().FontSize(13).Weight(700).Color("$accent").Selectable()
-	pvMeta := caution.Label("").Mono().FontSize(10).Color("$inkDim").Wrap()
-
-	pvBody := caution.Label("SELECT AN OBJECT TO SCAN").Mono().FontSize(10).Color("$ink").Wrap().Selectable().
-		Anchor(caution.A{Left: caution.Px(10), Top: caution.Px(10), Right: caution.Px(10)})
+	pvName := sans("No selection", typeTitle, "$ink").Weight(650).Selectable()
+	pvMeta := mono("", typeCaption, "$inkDim").Wrap()
+	pvScroll := caution.Scroll()
+	setPvBody := func(text string, color string) {
+		pvScroll.Clear()
+		pvScroll.Add(mono(text, 11.5, color).Wrap().Selectable().
+			Anchor(caution.A{Left: caution.Px(12), Top: caution.Px(10), Right: caution.Px(12)}))
+	}
 
 	cols := []caution.Col{
-		{Key: "mark", Title: "", Width: 26},
-		{Key: "name", Title: "NAME", Weight: 3},
-		{Key: "type", Title: "TYPE", Width: 58},
-		{Key: "size", Title: "SIZE", Width: 82},
-		{Key: "mode", Title: "MODE", Width: 108},
-		{Key: "mod", Title: "MODIFIED", Width: 136},
-		{Key: "open", Title: "", Width: 80, Kind: "button"},
+		{Key: "mark", Title: "", Width: 24},
+		{Key: "name", Title: "Name", Weight: 3},
+		{Key: "type", Title: "Kind", Width: 64},
+		{Key: "size", Title: "Size", Width: 80},
+		{Key: "mode", Title: "Permissions", Width: 100},
+		{Key: "mod", Title: "Modified", Width: 128},
+		{Key: "open", Title: "", Width: 64, Kind: "button"},
 	}
 
 	for i := range cols {
@@ -178,13 +293,13 @@ func mount(s *caution.Session) *caution.Node {
 	}
 	table := caution.Table(cols, 0).RowKey(1)
 
-	tree := caution.Tree([]caution.Col{{Key: "node", Title: "FILESYSTEM"}}, nil)
+	tree := caution.Tree([]caution.Col{{Key: "node", Title: "Name"}}, nil)
 
 	gibsonFeed := caution.Shader(caution.FX{Frag: gibsonFrag, Animate: true, Uniforms: accentRGB(themeName)}).
 		Anchor(fullA(0))
 
-	cmdField := caution.TextField("").Mono().FontSize(12).
-		Placeholder("TYPE A DIRECTIVE. TRY help, cd ~, find <text>").Fill(1)
+	cmdField := caution.TextField("").Mono().FontSize(typeBody).
+		Placeholder("Type a command: cd ~, find <text>, gibson, or help").Fill(1)
 
 	setStatus := func(msg string) { statusLbl.SetText(msg) }
 
@@ -192,17 +307,17 @@ func mount(s *caution.Session) *caution.Node {
 		accessGen++
 		gen := accessGen
 		if ok {
-			accessLbl.SetText("ACCESS GRANTED").SetColor("$accent")
+			accessLbl.SetText("Access granted").SetColor("$accent")
 		} else {
-			accessLbl.SetText("ACCESS DENIED").SetColor("#ff3355")
+			accessLbl.SetText("Access denied").SetColor("$crit")
 			if msg != "" {
-				setStatus(strings.ToUpper(msg))
+				setStatus(msg)
 			}
 		}
 		time.AfterFunc(2400*time.Millisecond, func() {
 			s.Update(func() {
 				if gen == accessGen {
-					accessLbl.SetText("SECURE").SetColor("$inkFaint")
+					accessLbl.SetText("")
 				}
 			})
 		})
@@ -228,6 +343,13 @@ func mount(s *caution.Session) *caution.Node {
 			}
 		}
 		return entry{}, false
+	}
+
+	plural := func(n int, one, many string) string {
+		if n == 1 {
+			return "1 " + one
+		}
+		return fmt.Sprintf("%d %s", n, many)
 	}
 
 	rebuild := func() {
@@ -257,18 +379,18 @@ func mount(s *caution.Session) *caution.Node {
 				sz += e.size
 			}
 		}
-		c := fmt.Sprintf("%d DIR / %d FILE / %s", nd, nf, human(sz))
+		c := fmt.Sprintf("%s · %s · %s", plural(nd, "folder", "folders"), plural(nf, "file", "files"), human(sz))
 		if filter != "" {
-			c = fmt.Sprintf("FILTER \"%s\" :: %s", strings.ToUpper(filter), c)
+			c = fmt.Sprintf("matching \"%s\" · %s", filter, c)
 		}
 		countsLbl.SetText(c)
 	}
 
 	showPreviewFor := func(key string) {
 		if key == "" || key == ".." {
-			pvName.SetText("NO TARGET")
+			pvName.SetText("No selection")
 			pvMeta.SetText("")
-			pvBody.SetText("SELECT AN OBJECT TO SCAN")
+			setPvBody("Select a file to preview it.", "$inkFaint")
 			return
 		}
 		e, ok := entryByName(key)
@@ -276,48 +398,49 @@ func mount(s *caution.Session) *caution.Node {
 			return
 		}
 		full := filepath.Join(cur, e.name)
-		pvName.SetText(strings.ToUpper(e.name))
-		mod := "--"
+		pvName.SetText(e.name)
+		mod := "unknown"
 		if !e.mod.IsZero() {
 			mod = e.mod.Format("2006-01-02 15:04")
 		}
-		pvMeta.SetText(fmt.Sprintf("%s · %s · %s\n%s", typeCell(e), human(e.size), mod, e.mode.String()))
 		if e.dir {
+			pvMeta.SetText(fmt.Sprintf("%s · %s\n%s", kindCell(e), mod, e.mode.String()))
 			des, err := os.ReadDir(full)
 			if err != nil {
-				pvBody.SetText("ACCESS DENIED\n" + strings.ToUpper(err.Error()))
+				setPvBody("Can't read this folder.\n"+err.Error(), "$crit")
 				return
 			}
 			var b strings.Builder
-			fmt.Fprintf(&b, "DIRECTORY NODE :: %d OBJECTS\n\n", len(des))
+			fmt.Fprintf(&b, "%s\n\n", plural(len(des), "item", "items"))
 			for i, de := range des {
-				if i >= 22 {
-					b.WriteString("…\n")
+				if i >= 40 {
+					fmt.Fprintf(&b, "… and %d more\n", len(des)-i)
 					break
 				}
-				mark := "·"
+				name := de.Name()
 				if de.IsDir() {
-					mark = "»"
+					name += "/"
 				}
-				fmt.Fprintf(&b, "%s %s\n", mark, de.Name())
+				fmt.Fprintf(&b, "%s\n", name)
 			}
-			pvBody.SetText(b.String())
+			setPvBody(b.String(), "$ink")
 			return
 		}
+		pvMeta.SetText(fmt.Sprintf("%s · %s · %s\n%s", kindCell(e), human(e.size), mod, e.mode.String()))
 		data, trunc, err := readCap(full, 4096)
 		if err != nil {
-			pvBody.SetText("ACCESS DENIED\n" + strings.ToUpper(err.Error()))
+			setPvBody("Can't read this file.\n"+err.Error(), "$crit")
 			return
 		}
 		if isText(data) {
 			txt := clipLines(string(data), 48, 160)
 			if trunc {
-				txt += "\n[ TRUNCATED :: VIEW FOR FULL SCAN ]"
+				txt += "\n\n… open it to read the rest"
 			}
-			pvBody.SetText(txt)
+			setPvBody(txt, "$ink")
 		} else {
 			n := min(1024, len(data))
-			pvBody.SetText("BINARY OBJECT :: HEX SCAN\n\n" + hexDump(data[:n], 8))
+			setPvBody("Binary file. The first "+human(int64(n))+" as hex:\n\n"+hexDump(data[:n], 8), "$inkDim")
 		}
 	}
 
@@ -329,26 +452,28 @@ func mount(s *caution.Session) *caution.Node {
 			return
 		}
 		var body string
+		limit := "64 KB"
 		if !forceHex && isText(data) {
 			body = clipLines(string(data), 2000, 400)
 		} else {
 			if len(data) > 8<<10 {
 				data, trunc = data[:8<<10], true
 			}
+			limit = "8 KB"
 			body = hexDump(data, 16)
 		}
 		if trunc {
-			body += "\n[ TRANSMISSION TRUNCATED ]"
+			body += "\n… truncated at " + limit
 		}
 		meta := fmt.Sprintf("%s · %s · %s", full, human(e.size), e.mode.String())
-		dlg := caution.Dialog(strings.ToUpper(e.name)).CardSize(860, 560)
+		dlg := caution.Dialog(e.name).CardSize(880, 580)
 		dlg.OnDismiss(func() { dlg.Remove() })
 		dlg.Kids(caution.DockPanel().Anchor(fullA(0)).Kids(
-			caution.VStack().Pad(10).Dock("top").Kids(
-				caution.Label(meta).Mono().FontSize(10).Color("$inkDim").Selectable()),
+			caution.VStack().Pad(12).Dock("top").Kids(
+				mono(meta, typeCaption, "$inkDim").Selectable()),
 			caution.Scroll().Kids(
-				caution.Label(body).Mono().FontSize(11).Wrap().Selectable().
-					Anchor(caution.A{Left: caution.Px(12), Top: caution.Px(4), Right: caution.Px(12)})),
+				mono(body, typeBody, "$ink").Wrap().Selectable().
+					Anchor(caution.A{Left: caution.Px(14), Top: caution.Px(4), Right: caution.Px(14)})),
 		))
 		root.Add(dlg)
 	}
@@ -490,8 +615,7 @@ func mount(s *caution.Session) *caution.Node {
 		table.SetSelectedKey("")
 		showPreviewFor("")
 		tree.SetSelectedKey(path)
-		flashAccess(true, "")
-		setStatus(fmt.Sprintf("SECTOR SCANNED :: %d OBJECTS", len(ents)))
+		setStatus(plural(len(ents), "item", "items") + " in " + filepath.Base(path))
 		if gib != nil && gib.isOpen() {
 			gib.refresh()
 		}
@@ -499,16 +623,26 @@ func mount(s *caution.Session) *caution.Node {
 	}
 
 	applyTheme := func(name string) {
-		if _, ok := themes[name]; !ok {
+		t, ok := themeByName(name)
+		if !ok {
 			return
 		}
-		themeName = name
-		s.SetTheme(themes[name])
-		gibsonFeed.SetUniforms(accentRGB(name))
-		if gib != nil {
-			gib.setTint(name)
+		th = t
+		themeName = t.Name
+		s.SetTheme(t.Tokens)
+		s.SetMetrics(metricsFor(t))
+		for _, r := range roundeds {
+			rad := panelRadius(t)
+			if r.inner {
+				rad = max(0, rad-2)
+			}
+			r.n.Radius(rad)
 		}
-		setStatus("IDENTITY: " + name)
+		gibsonFeed.SetUniforms(accentRGB(t.Name))
+		if gib != nil {
+			gib.setTint(t.Name)
+		}
+		setStatus("Theme: " + t.Name)
 		persist()
 	}
 	crtState := func() (frag string, animate bool, curve float64) {
@@ -530,11 +664,11 @@ func mount(s *caution.Session) *caution.Node {
 	}
 
 	showHelp := func() {
-		dlg := caution.Dialog("DIRECTIVES").CardSize(600, 520)
+		dlg := caution.Dialog("Commands").CardSize(620, 560)
 		dlg.OnDismiss(func() { dlg.Remove() })
 		dlg.Kids(caution.Scroll().Anchor(fullA(0)).Kids(
-			caution.Label(helpText).Mono().FontSize(11).Wrap().Selectable().
-				Anchor(caution.A{Left: caution.Px(16), Top: caution.Px(14), Right: caution.Px(16)})))
+			mono(helpText, typeBody, "$ink").Wrap().Selectable().
+				Anchor(caution.A{Left: caution.Px(18), Top: caution.Px(14), Right: caution.Px(18)})))
 		root.Add(dlg)
 	}
 
@@ -557,14 +691,14 @@ func mount(s *caution.Session) *caution.Node {
 					if odd {
 						c = "#ff2fbf"
 					}
-					titleLbl.SetText("HACK THE PLANET! HACK THE PLANET!").SetColor(c)
+					wordmark.SetText("HACK THE PLANET! HACK THE PLANET!").SetColor(c)
 				})
 			}
 			s.Update(func() {
 				if gen != hackGen {
 					return
 				}
-				titleLbl.SetText("CFE :: FILE EXPLORER").SetColor("$ink")
+				wordmark.SetText("cfe").SetColor("$ink")
 				setStatus("HACK THE PLANET.")
 			})
 		}()
@@ -597,63 +731,74 @@ func mount(s *caution.Session) *caution.Node {
 		}()
 	}
 
+	toggleHidden := func() {
+		showHidden = !showHidden
+		rebuild()
+		persist()
+	}
+	toggleCRT := func() {
+		crtOn = !crtOn
+		applyCRT()
+		persist()
+	}
+
 	var rebuildMenu func()
 	rebuildMenu = func() {
-		onoff := func(b bool) string {
-			if b {
-				return "ON"
+		var themeItems []caution.MenuItem
+		for i, t := range themes {
+			if i > 0 && t.Neon && !themes[i-1].Neon {
+				themeItems = append(themeItems, caution.MenuItem{Sep: true})
 			}
-			return "OFF"
+			themeItems = append(themeItems, caution.MenuItem{Title: t.Name, OnPick: func() { applyTheme(t.Name) }})
 		}
-		themeItems := make([]caution.MenuItem, 0, len(themeNames))
-		for _, n := range themeNames {
-			themeItems = append(themeItems, caution.MenuItem{Title: n, OnPick: func() { applyTheme(n) }})
+		dotfiles := "Show dotfiles"
+		if showHidden {
+			dotfiles = "Hide dotfiles"
 		}
 		s.SetMenu(
-			caution.Menu{Title: "FILE", Items: []caution.MenuItem{
-				{Title: "UP ONE LEVEL", Key: "u", OnPick: func() { nav(filepath.Dir(cur)) }},
-				{Title: "HOME SECTOR", Key: "shift+cmd+g", OnPick: func() { nav(home) }},
-				{Title: "ROOT SECTOR", Key: "shift+cmd+r", OnPick: func() { nav("/") }},
+			caution.Menu{Title: "File", Items: []caution.MenuItem{
+				{Title: "Back", Key: "[", OnPick: back},
+				{Title: "Forward", Key: "]", OnPick: forward},
+				{Title: "Up one level", Key: "u", OnPick: func() { nav(filepath.Dir(cur)) }},
 				{Sep: true},
-				{Title: "RE-SCAN", Key: "r", OnPick: func() { nav(cur) }},
+				{Title: "Home", Key: "shift+cmd+g", OnPick: func() { nav(home) }},
+				{Title: "Root", Key: "shift+cmd+r", OnPick: func() { nav("/") }},
+				{Sep: true},
+				{Title: "Refresh", Key: "r", OnPick: func() { nav(cur) }},
 			}},
-			caution.Menu{Title: "VIEW", Items: []caution.MenuItem{
-				{Title: "GIBSON MODE", Key: "g", OnPick: func() {
+			caution.Menu{Title: "View", Items: []caution.MenuItem{
+				{Title: "Gibson", Key: "g", OnPick: func() {
 					if gib != nil {
 						gib.toggle()
 					}
 				}},
 				{Sep: true},
-				{Title: "DOTFILES: " + onoff(showHidden), Key: "i", OnPick: func() {
-					showHidden = !showHidden
-					rebuild()
+				{Title: dotfiles, Key: "i", OnPick: func() {
+					toggleHidden()
 					rebuildMenu()
-					persist()
 				}},
+				{Title: "Theme", Items: themeItems},
 				{Sep: true},
-				{Title: "CRT: " + onoff(crtOn), Key: "e", OnPick: func() {
-					crtOn = !crtOn
-					applyCRT()
+				{Title: "CRT effect: " + onoff(crtOn), Key: "e", OnPick: func() {
+					toggleCRT()
 					rebuildMenu()
-					persist()
 				}},
-				{Title: "TUBE FLICKER: " + onoff(flickerOn), OnPick: func() {
+				{Title: "Tube flicker: " + onoff(flickerOn), OnPick: func() {
 					flickerOn = !flickerOn
 					applyCRT()
 					rebuildMenu()
 					persist()
 				}},
 				{Sep: true},
-				{Title: "SOUND: " + onoff(soundOn), OnPick: func() {
+				{Title: "Sound: " + onoff(soundOn), OnPick: func() {
 					soundOn = !soundOn
 					applySound()
 					rebuildMenu()
 					persist()
 				}},
 			}},
-			caution.Menu{Title: "IDENTITY", Items: themeItems},
-			caution.Menu{Title: "HELP", Items: []caution.MenuItem{
-				{Title: "DIRECTIVES", OnPick: showHelp},
+			caution.Menu{Title: "Help", Items: []caution.MenuItem{
+				{Title: "Commands", OnPick: showHelp},
 			}},
 		)
 	}
@@ -663,11 +808,9 @@ func mount(s *caution.Session) *caution.Node {
 		if low == "" {
 			return
 		}
-		for _, n := range themeNames {
-			if low == strings.ToLower(n) {
-				applyTheme(n)
-				return
-			}
+		if t, ok := themeByName(low); ok {
+			applyTheme(t.Name)
+			return
 		}
 		switch low {
 		case "crash override":
@@ -722,29 +865,25 @@ func mount(s *caution.Session) *caution.Node {
 			nav(cur)
 			return
 		case "pwd":
-			setStatus("SECTOR: " + cur)
+			setStatus(cur)
 			return
 		case "find", "filter", "grep":
 			filter = strings.ToLower(arg)
 			rebuild()
-			setStatus("FILTER ENGAGED: \"" + strings.ToUpper(arg) + "\"")
+			setStatus("Filtering for \"" + arg + "\"")
 			return
 		case "clear":
 			filter = ""
 			rebuild()
-			setStatus("FILTER DROPPED")
+			setStatus("Filter cleared")
 			return
 		case "hidden", "dotfiles":
-			showHidden = !showHidden
-			rebuild()
+			toggleHidden()
 			rebuildMenu()
-			persist()
 			return
 		case "crt":
-			crtOn = !crtOn
-			applyCRT()
+			toggleCRT()
 			rebuildMenu()
-			persist()
 			return
 		case "help", "?":
 			showHelp()
@@ -757,19 +896,19 @@ func mount(s *caution.Session) *caution.Node {
 			nav(p)
 			return
 		}
-		setStatus("UNRECOGNIZED DIRECTIVE: " + strings.ToUpper(line))
+		setStatus("Unknown command: " + line + ". Type help for the list.")
 	}
 
 	table.RowsFunc(func(start, end int) [][]string {
 		out := make([][]string, 0, max(0, end-start+1))
 		for i := start; i <= end && i < len(rows); i++ {
 			e := rows[i]
-			mark, size, mode, mod, act, typ := "·", "--", e.mode.String(), "--", "VIEW", typeCell(e)
+			mark, size, mode, mod, act, typ := "", "", e.mode.String(), "", "View", kindCell(e)
 			if e.dir {
-				mark, act = "»", "OPEN>>"
+				mark, act = "›", "Open"
 			}
 			if e.name == ".." {
-				mark, typ, mode, act = "«", "UP", "--", "OPEN>>"
+				mark, typ, mode, act = "↑", "Parent", "", "Open"
 			}
 			if !e.dir {
 				size = human(e.size)
@@ -807,14 +946,14 @@ func mount(s *caution.Session) *caution.Node {
 		persist()
 	})
 	table.Context(
-		caution.ContextItem{Title: "OPEN", OnPick: func() { activate(selKey, false) }},
-		caution.ContextItem{Title: "HEX DUMP", OnPick: func() {
+		caution.ContextItem{Title: "Open", OnPick: func() { activate(selKey, false) }},
+		caution.ContextItem{Title: "Hex dump", OnPick: func() {
 			if e, ok := entryByName(selKey); ok && !e.dir {
 				openViewer(e, true)
 			}
 		}},
 		caution.ContextItem{Sep: true},
-		caution.ContextItem{Title: "RE-SCAN SECTOR", OnPick: func() { nav(cur) }},
+		caution.ContextItem{Title: "Refresh", OnPick: func() { nav(cur) }},
 	)
 	tree.OnRowToggle(func(key string, expanded bool) {
 		if !expanded || strings.HasSuffix(key, "\x00") {
@@ -857,63 +996,108 @@ func mount(s *caution.Session) *caution.Node {
 	s.OnAux(func(button int) {
 		switch button {
 		case 4:
-			if histIdx > 0 {
-				navigatingHist = true
-				if nav(history[histIdx-1]) {
-					histIdx--
-				}
-				navigatingHist = false
-			}
+			back()
 		case 5:
-			if histIdx < len(history)-1 {
-				navigatingHist = true
-				if nav(history[histIdx+1]) {
-					histIdx++
-				}
-				navigatingHist = false
-			}
+			forward()
 		}
 	})
 
-	header := caution.Panel().Bg("$titlebar").Border("$edge", 1).H(44).Dock("top").WindowDrag().
-		Kids(titleLbl, clockLbl, dateLbl)
-	pathBar := caution.Panel().Bg("$panelAlt").Border("$edgeSoft", 1).H(36).Dock("top").Kids(
-		caution.HStack().Gap(8).Align("center").Anchor(caution.A{
-			Left: caution.Px(10), Right: caution.Px(6), Top: caution.Px(0), Bottom: caution.Px(0)}).Kids(
-			caution.Label("PATH://").Mono().FontSize(12).Weight(700).Color("$accent"),
-			pathLbl, upBtn, homeBtn, scanBtn))
+	pathBox := round(caution.Panel().Bg("$panelInset").Border("$edgeSoft", 1).H(30).Fill(1).Clips(), true).Kids(
+		pathLbl.Anchor(caution.A{Left: caution.Px(10), Right: caution.Px(10), CenterY: caution.Px(0)}))
+	headRow.Kids(
+		caution.HStack().Gap(8).Align("center").Kids(
+			round(caution.Panel().Bg("$accent").W(10).H(10), true),
+			wordmark),
+		caution.Panel().W(6),
+		caution.HStack().Gap(4).Align("center").Kids(backBtn, fwdBtn, upBtn),
+		pathBox,
+		caution.HStack().Gap(6).Align("center").Kids(homeBtn, scanBtn, gibBtn),
+		clockSlot,
+	)
+	header := caution.Panel().Bg("$titlebar").Clips().WindowDrag().Dock("top").H(titlebarH).Kids(
+		caution.Panel().Bg("$edgeSoft").H(1).
+			Anchor(caution.A{Left: caution.Px(0), Right: caution.Px(0), Bottom: caution.Px(0)}),
+		headRow)
+
 	statusRow = caution.HStack().Gap(14).Align("center").Anchor(caution.A{
-		Left: caution.Px(10), Right: caution.Px(10), Top: caution.Px(0), Bottom: caution.Px(0)}).Kids(
-		statusLbl, caution.Panel().Fill(1), countsLbl, accessLbl)
-	statusBar := caution.Panel().Bg("$titlebar").Border("$edge", 1).H(26).Dock("bottom").Kids(statusRow)
-	cmdBar := caution.Panel().Bg("$panelAlt").Border("$edgeSoft", 1).H(36).Dock("bottom").Kids(
-		caution.HStack().Gap(8).Align("center").Anchor(caution.A{
-			Left: caution.Px(10), Right: caution.Px(10), Top: caution.Px(0), Bottom: caution.Px(0)}).Kids(
-			caution.Label("CFE>").Mono().FontSize(12).Weight(700).Color("$accent"),
+		Left: caution.Px(4), Right: caution.Px(4), Top: caution.Px(0), Bottom: caution.Px(0)}).Kids(
+		statusLbl, caution.Panel().Fill(1), accessLbl, countsLbl)
+	footer := caution.Panel().H(footerH).Dock("bottom").Kids(statusRow)
+	cmdBar := caution.Panel().H(cmdBarH).Dock("bottom").Kids(
+		caution.HStack().Gap(10).Align("center").Anchor(caution.A{
+			Left: caution.Px(4), Right: caution.Px(4), Top: caution.Px(0), Bottom: caution.Px(0)}).Kids(
+			mono("›", typeTitle, "$accent").Weight(700),
 			cmdField,
-			caution.Label("CMD+L").Mono().FontSize(9).Color("$inkFaint")))
+			mono("⌘L", typeCaption, "$inkFaint")))
 
-	gibsonPanel := caution.Panel().Border("$edge", 1).H(170).Dock("bottom").Kids(
+	feedCard := card("Gibson", caution.Panel().Kids(
 		gibsonFeed,
-		caution.Label("THE GIBSON :: LIVE FEED").Mono().FontSize(9).Color("$accent").
-			Anchor(caution.A{Left: caution.Px(8), Bottom: caution.Px(6)}))
-	sidebar := caution.Panel().Bg("$panelInset").Border("$edgeSoft", 1).Kids(
-		caution.DockPanel().Anchor(fullA(1)).Kids(gibsonPanel, tree))
+		caution.Glass().HoverFill("#ffffff10").Tip("Fly this folder in 3D (⌘G)").Anchor(fullA(0)).
+			OnPick(func(_, _ float64, _ *caution.Node) {
+				if gib != nil {
+					gib.enter()
+				}
+			})),
+		mono("live", typeCaption, "$inkFaint"))
+	sidebar := caution.DockPanel().DockGap(dockGap).Kids(
+		feedCard.Dock("bottom").H(feedH),
+		card("Folders", tree))
+	filesCard := card("Files", table)
+	previewCard := card("Preview", caution.DockPanel().Kids(
+		caution.VStack().Pad(12).Gap(6).Dock("top").Kids(pvName, pvMeta),
+		caution.Panel().Bg("$edgeSoft").H(1).Dock("top"),
+		pvScroll))
 
-	tablePanel := caution.Panel().Bg("$panelInset").Border("$edgeSoft", 1).Kids(
-		table.Anchor(fullA(1)))
-	preview := caution.Panel().Bg("$panelInset").Border("$edgeSoft", 1).Kids(
-		caution.DockPanel().Anchor(fullA(1)).Kids(
-			caution.VStack().Pad(10).Gap(6).Dock("top").Kids(
-				caution.Label("PREVIEW //").Mono().FontSize(9).Color("$inkFaint"),
-				pvName, pvMeta),
-			caution.Scroll().Kids(pvBody)))
+	bodyHost := caution.Panel()
+	var bodyNode *caution.Node
+	tier := -1
+	layout := func(t int, vw float64) {
+		if t == tier {
+			return
+		}
+		tier = t
+		var next *caution.Node
+		switch t {
+		case tierSmall:
+			next = caution.Panel()
+			bodyHost.Add(next.Anchor(fullA(0)))
+			next.Add(filesCard.Anchor(fullA(0)))
+		case tierNormal:
+			next = caution.HSplit().SplitPos(sidebarW).SplitMin(190, 380)
+			bodyHost.Add(next.Anchor(fullA(0)))
+			next.Add(sidebar)
+			next.Add(filesCard)
+		default:
+			avail := vw - 2*contentPad - sidebarW - 12
+			mid := caution.HSplit().SplitPos(max(380, avail*0.62)).SplitMin(380, 240)
+			next = caution.HSplit().SplitPos(sidebarW).SplitMin(190, 640)
+			bodyHost.Add(next.Anchor(fullA(0)))
+			next.Add(sidebar)
+			next.Add(mid)
+			mid.Add(filesCard)
+			mid.Add(previewCard)
+		}
+		if bodyNode != nil {
+			bodyNode.Remove()
+		}
+		bodyNode = next
+		clockW := 72.0
+		if t == tierSmall {
+			clockW = 0
+		}
+		clockSlot.W(clockW)
+	}
 
-	mainSplit := caution.HSplit().SplitPos(660).SplitMin(380, 240).Kids(tablePanel, preview)
-	body := caution.HSplit().SplitPos(260).SplitMin(190, 480).Kids(sidebar, mainSplit)
-
-	appPane = caution.DockPanel().Anchor(fullA(0)).Kids(header, pathBar, statusBar, cmdBar, body)
+	appPane = caution.DockPanel().Anchor(fullA(0)).Kids(
+		header,
+		caution.DockPanel().Pad(contentPad).DockGap(dockGap).Kids(footer, cmdBar, bodyHost))
 	root = caution.Panel().Bg("$bg").Kids(appPane)
+
+	vw, _ := s.Viewport()
+	if vw < 100 {
+		vw = float64(winW)
+	}
+	layout(tierFor(vw), vw)
 
 	gib = newGibson(gibsonDeps{
 		s:     s,
@@ -957,6 +1141,7 @@ func mount(s *caution.Session) *caution.Node {
 	}
 	applySound()
 	s.OnResize(func(w, h float64) {
+		layout(tierFor(w), w)
 		if gib.isOpen() {
 			gib.relayout()
 		}
@@ -965,8 +1150,6 @@ func mount(s *caution.Session) *caution.Node {
 			persist()
 		}
 	})
-
-	setStatus("READY. TYPE help FOR DIRECTIVES.")
 
 	go func() {
 		t := time.NewTicker(time.Second)
@@ -978,8 +1161,8 @@ func mount(s *caution.Session) *caution.Node {
 			case <-t.C:
 				s.Update(func() {
 					now := time.Now()
-					clockLbl.SetText(now.Format("15:04:05"))
-					dateLbl.SetText(strings.ToUpper(now.Format("Mon 02 Jan 2006")))
+					clockLbl.SetText(now.Format("15:04"))
+					dateLbl.SetText(now.Format("Mon 2 Jan"))
 				})
 			}
 		}
@@ -999,6 +1182,7 @@ func mount(s *caution.Session) *caution.Node {
 	}
 	expandTo(start)
 	tree.SetSelectedKey(start)
+	setStatus("Ready. Type help for commands.")
 
 	return root
 }
