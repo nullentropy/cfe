@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"syscall"
 	"time"
 
 	caution "github.com/nullentropy/caution"
@@ -24,7 +23,7 @@ func logPanicsTo() {
 	if err != nil {
 		return
 	}
-	_ = syscall.Dup2(int(f.Fd()), 2)
+	redirectStderr(f)
 	os.Stderr = f
 	log.SetOutput(f)
 	log.Printf("---- CFE launched %s ----", time.Now().Format(time.RFC3339))
