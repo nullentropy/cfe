@@ -1,5 +1,7 @@
 package main
 
+import caution "github.com/nullentropy/caution"
+
 // The CRT shaders stay in caution's shared ES3 subset so the browser and native
 // terminals render identically, and stay hue-neutral so the tube never fights
 // the theme.
@@ -8,13 +10,32 @@ package main
 // tube bends the image, so keep it in sync with the 0.012 literals below.
 const crtCurve = 0.012
 
-// crtPass is the tube switched off: a passthrough that keeps the effect layer
-// mounted, so toggling never has to add or remove the prop.
-const crtPass = `
-vec4 effect(vec2 uv) { return src(uv); }`
+const (
+	crtFPS   = 60.0
+	feedFPS  = 30.0
+	sceneFPS = 60.0
+)
 
-// crtStatic has no u_time, so when the tube is on but idle the frame never
-// changes: one cached composite quad, no ongoing cost.
+type crtMode struct{ on, flicker bool }
+
+func (m crtMode) curve() float64 {
+	if m.on {
+		return crtCurve
+	}
+	return 0
+}
+
+func (m crtMode) apply(n caution.Node) {
+	switch {
+	case !m.on:
+		n.Base().ClearEffect()
+	case m.flicker:
+		n.Base().Effect(caution.FX{Frag: crtFlicker, Animate: true, Uniforms: map[string]float64{caution.UFPS: crtFPS}})
+	default:
+		n.Base().Effect(caution.FX{Frag: crtStatic})
+	}
+}
+
 const crtStatic = `
 vec4 effect(vec2 uv) {
   vec2 c = uv * 2.0 - 1.0;
@@ -31,8 +52,6 @@ vec4 effect(vec2 uv) {
 }`
 
 // crtFlicker is the animated tube: the static look plus hum and an occasional
-// glitch burst. crtStatic stays glitch-free so idle costs nothing; this is only
-// mounted when flicker is on.
 const crtFlicker = `
 float gh(float x) { return fract(sin(x * 127.1) * 43758.5453); }
 vec4 effect(vec2 uv) {

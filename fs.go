@@ -1,26 +1,37 @@
 package main
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 )
 
-// entry is one listing row. dir/link are the entry's own type, so a symlink to
-// a directory reads as a link, not a dir
 type entry struct {
-	name string
-	dir  bool
-	link bool
-	size int64
-	mode fs.FileMode
-	mod  time.Time
+	name  string
+	fold  string
+	dir   bool
+	link  bool
+	toDir bool
+	size  int64
+	mode  fs.FileMode
+	mod   time.Time
+}
+
+func named(name string) entry { return entry{name: name, fold: strings.ToLower(name)} }
+
+func (e entry) opensDir() bool { return e.dir || e.toDir }
+
+func isDir(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
 }
 
 func readDir(path string) ([]entry, error) {
@@ -30,12 +41,16 @@ func readDir(path string) ([]entry, error) {
 	}
 	out := make([]entry, 0, len(des))
 	for _, de := range des {
-		e := entry{name: de.Name(), dir: de.IsDir()}
+		e := named(de.Name())
+		e.dir = de.IsDir()
+		e.link = de.Type()&fs.ModeSymlink != 0
 		if info, err := de.Info(); err == nil { // a failed stat degrades to zeros, not a failed listing
 			e.size = info.Size()
 			e.mode = info.Mode()
 			e.mod = info.ModTime()
-			e.link = info.Mode()&fs.ModeSymlink != 0
+		}
+		if e.link {
+			e.toDir = isDir(filepath.Join(path, e.name))
 		}
 		out = append(out, e)
 	}
@@ -44,26 +59,28 @@ func readDir(path string) ([]entry, error) {
 }
 
 func sortEntries(es []entry, key string, asc bool) {
-	sort.SliceStable(es, func(i, j int) bool {
-		a, b := es[i], es[j]
+	slices.SortStableFunc(es, func(a, b entry) int {
 		if a.dir != b.dir {
-			return a.dir
+			if a.dir {
+				return -1
+			}
+			return 1
 		}
-		var less bool
+		var c int
 		switch key {
 		case "size":
-			less = a.size < b.size
+			c = cmp.Compare(a.size, b.size)
 		case "mod":
-			less = a.mod.Before(b.mod)
+			c = a.mod.Compare(b.mod)
 		case "type":
-			less = extOf(a) < extOf(b)
+			c = strings.Compare(extOf(a), extOf(b))
 		default:
-			less = strings.ToLower(a.name) < strings.ToLower(b.name)
+			c = strings.Compare(a.fold, b.fold)
 		}
 		if !asc {
-			less = !less
+			c = -c
 		}
-		return less
+		return c
 	})
 }
 
@@ -71,7 +88,42 @@ func extOf(e entry) string {
 	if e.dir {
 		return ""
 	}
-	return strings.ToLower(strings.TrimPrefix(filepath.Ext(e.name), "."))
+	return strings.TrimPrefix(filepath.Ext(e.fold), ".")
+}
+
+func subfolders(path string) ([]string, error) {
+	des, err := os.ReadDir(path)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, de := range des {
+		name := de.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if de.IsDir() || de.Type()&fs.ModeSymlink != 0 && isDir(filepath.Join(path, name)) {
+			names = append(names, name)
+		}
+	}
+	slices.SortFunc(names, func(a, b string) int {
+		return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+	})
+	return names, nil
+}
+
+func firstNames(path string, n int) ([]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(n)
+	if err == io.EOF {
+		err = nil
+	}
+	slices.Sort(names)
+	return names, err
 }
 
 func typeCell(e entry) string {
@@ -116,7 +168,16 @@ func human(n int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
+var errNotRegular = errors.New("not a regular file")
+
 func readCap(path string, capN int) ([]byte, bool, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, false, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, false, &fs.PathError{Op: "read", Path: path, Err: errNotRegular}
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, false, err

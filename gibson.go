@@ -3,9 +3,9 @@ package main
 import (
 	"fmt"
 	"math"
-	"math/rand"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,16 +37,16 @@ const (
 	kindLink   = 2
 	kindPortal = 3
 
-	gibCell   = 4.0
-	gibFocal  = 1.55
-	gibMaxTow = 63
-	gibHudTop = titlebarH
-	gibHudBot = 84.0
-	gibSlack  = 24.0
-	gibDblMs  = 450 * time.Millisecond
-
-	idleOrbit  = 0
-	idleStreet = 1
+	gibCell     = 4.0
+	towerMaxHW  = 1.15
+	towerMaxHH  = 3.3
+	gibFocal    = 1.55
+	gibMaxTow   = 63
+	gibHudTop   = titlebarH
+	gibHudBot   = 84.0
+	gibSlack    = 24.0
+	gibDblMs    = 450 * time.Millisecond
+	overlayFade = 200 * time.Millisecond
 
 	entryDefault = 0 // swoop in from a high far vantage
 	entryDive    = 1 // emerge low from a jack-in, then rise to survey
@@ -56,7 +56,6 @@ const (
 	gibMaxDist = 120.0
 	gibMinEl   = 0.06
 	gibMaxEl   = 1.45
-	gibIdleSec = 4.0
 )
 
 type pose struct {
@@ -116,14 +115,19 @@ type tower struct {
 
 type gibsonDeps struct {
 	s          *caution.Session
-	root       *caution.Node
-	nav        func(path string) bool
-	view       func(e entry, hex bool)
+	post       func(func())
+	done       <-chan struct{}
+	setClock   func(seconds float64)
+	readClock  func(fn func(seconds float64))
+	root       *caution.PanelNode
+	app        *caution.DockNode
+	open       func(path string, done func(error))
+	view       func(dir string, e entry, hex bool)
 	cur        func() string
 	ents       func() []entry
 	theme      func() string
 	onTarget   func(name string)
-	crt        func() (frag string, animate bool, curve float64)
+	crt        func() crtMode
 	cmd        func(line string)
 	fullscreen func() bool
 	soundOn    func() bool
@@ -132,15 +136,16 @@ type gibsonDeps struct {
 type gibson struct {
 	gibsonDeps
 
-	overlay *caution.Node
-	scene   *caution.Node
-	glass   *caution.Node
-	topRow  *caution.Node
-	nameLbl *caution.Node
-	sector  *caution.Node
-	counts  *caution.Node
-	targetL *caution.Node
+	overlay *caution.PanelNode
+	scene   *caution.ShaderNode
+	glass   *caution.GlassNode
+	topRow  *caution.StackNode
+	nameLbl *caution.LabelNode
+	sector  *caution.LabelNode
+	counts  *caution.LabelNode
+	targetL *caution.LabelNode
 
+	dir    string
 	towers []tower
 	gridG  int
 	total  int
@@ -156,52 +161,49 @@ type gibson struct {
 	dragX, dragY      float64
 	dragMoved         bool
 
-	txtWords []uint32
-	txtOff   []int
-	txtLen   []int
-
 	crtCurve float64
 
 	diving     bool
+	waiting    bool
+	loadGen    int
 	tweenGen   int
-	enterGen   int
 	lastAct    time.Time
-	entryStyle int // how the next refresh flies the camera in, so a nav continues the gesture
+	entryStyle int
 
-	cmdField   *caution.Node
-	findLbl    *caution.Node
-	searchOn   bool
-	findQuery  string
-	matches    []int
-	matchIdx   int
-	matchFlags []float64
+	cmdField  *caution.TextFieldNode
+	findLbl   *caution.LabelNode
+	searchOn  bool
+	findQuery string
+	matches   []int
+	matchIdx  int
 
-	idleMode   int
-	idleSince  time.Time
-	orbitDwell time.Duration
-	stAxis     int // 0 = travel along X (fixed Z lane), 1 = along Z (fixed X lane)
-	stLane     float64
-	stPos      float64
-	stDir      float64
-	stEnd      float64
-	stHalf     float64
-	stLegs     int
-	stExiting  bool
-	stAtExit   bool
-	stSpeed    float64
-	stAz       float64
-	stEl       float64
-	stTy       float64
-	stDist     float64
+	idle       bool
+	catching   bool
+	onCatch    []func()
+	idleGen    int
+	legA, legB leg
+	st         street
+	hidden     bool
+	stopStep   chan struct{}
 
 	w, h float64
 }
 
 func newGibson(d gibsonDeps) *gibson {
-	return &gibson{gibsonDeps: d, sel: -1, lastPick: -1, orb: orbit{az: 0.7}}
+	if d.s != nil {
+		d.post, d.done = d.s.Update, d.s.Done()
+	}
+	g := &gibson{gibsonDeps: d, sel: -1, lastPick: -1, orb: orbit{az: 0.7}}
+	if g.readClock == nil {
+		g.setClock = func(seconds float64) { g.scene.SetClock(seconds) }
+		g.readClock = func(fn func(seconds float64)) { g.scene.Clock(fn) }
+	}
+	return g
 }
 
 func (g *gibson) isOpen() bool { return g.overlay != nil }
+
+func (g *gibson) busy() bool { return g.diving || g.waiting }
 
 func (g *gibson) toggle() {
 	if g.isOpen() {
@@ -247,32 +249,21 @@ func (g *gibson) enter() {
 		return
 	}
 	g.w, g.h = g.sceneDims()
-	g.buildTowers()
-	g.sel, g.lastPick = -1, -1
 	g.lastAct = time.Now()
-	g.idleMode = idleOrbit
-	g.idleSince = time.Now()
-	g.orbitDwell = gibDwell()
-	g.orb = g.farVantage(g.orb.az)
-	g.tgt = g.orb
-	g.cam = g.orb.toPose()
+	g.entryStyle = entryDefault
 
-	uni := g.uniforms()
-	uni["u_dive"] = 1
-	g.scene = caution.Shader(caution.FX{Frag: g.fragSrc(), Animate: true, Uniforms: uni}).
-		Frame(0, gibHudTop, g.w, g.h)
 	g.glass = caution.Glass().Frame(0, gibHudTop, g.w, g.h)
-	g.glass.OnPick(func(x, y float64, _ *caution.Node) { g.onLeftDown(x, y) })
+	g.glass.OnPick(func(x, y float64, _ caution.Node) { g.onLeftDown(x, y) })
 	g.glass.OnDragTo(func(x, y float64) { g.onPan(x, y) })
 	g.glass.OnDrop(func(x, y float64) { g.onLeftUp(x, y) })
 	g.glass.OnWheel(func(x, y, dx, dy float64) { g.onZoom(x, y, dy) })
 	g.glass.OnRightPick(func(x, y float64) { g.onRightDown(x, y) })
 	g.glass.OnRightDragTo(func(x, y float64) { g.onOrbit(x, y) })
-	g.glass.OnRightDrop(func(x, y float64) { g.orbiting = false })
+	g.glass.OnRightDrop(func(x, y float64) { g.take(func() { g.orbiting = false }) })
 
 	g.nameLbl = caution.Label("").Mono().FontSize(11).Weight(700).Color("$accent").
 		Frame(-500, -50, 280, 16)
-	g.sector = caution.Label("").Mono().FontSize(12).Color("$ink").Fill(1)
+	g.sector = caution.Label("").Mono().FontSize(12).Color("$ink").Grow(1)
 	g.counts = caution.Label("").Mono().FontSize(10).Color("$inkFaint")
 	g.targetL = caution.Label("NO TARGET").Mono().FontSize(12).Weight(700).Color("$accent")
 
@@ -280,21 +271,16 @@ func (g *gibson) enter() {
 		caution.Label("THE GIBSON //").Mono().FontSize(14).Weight(700).Color("$accent"),
 		g.sector,
 		g.counts,
-		caution.Button("UP").OnClick(func() {
-			if g.diving {
-				return
-			}
-			g.nav(filepath.Dir(g.cur()))
-		}),
+		caution.Button("UP").OnClick(g.goUp),
 		caution.Button("SURFACE").Primary().OnClick(func() { g.exit() }))
-	hairline := func(edge caution.A) *caution.Node {
+	hairline := func(edge caution.A) *caution.PanelNode {
 		edge.Left, edge.Right = caution.Px(0), caution.Px(0)
-		return caution.Panel().Bg("$edgeSoft").H(1).Anchor(edge)
+		return caution.Panel().Bg("$edgeSoft").Height(1).Anchor(edge)
 	}
-	topHud := caution.Panel().Bg("$titlebar").H(gibHudTop).WindowDrag().
+	topHud := caution.Panel().Bg("$titlebar").Height(gibHudTop).WindowDrag().
 		Anchor(caution.A{Left: caution.Px(0), Top: caution.Px(0), Right: caution.Px(0)}).
 		Kids(hairline(caution.A{Bottom: caution.Px(0)}), g.topRow)
-	g.cmdField = caution.TextField("").Mono().FontSize(12).Fill(1).
+	g.cmdField = caution.TextField("").Mono().FontSize(12).Grow(1).
 		Placeholder("type a name to search · next · prev · clear · cd <dir> · up · surface")
 	g.cmdField.OnCommit(func(v string) {
 		v = strings.TrimSpace(v)
@@ -305,7 +291,7 @@ func (g *gibson) enter() {
 	})
 	g.findLbl = caution.Label("").Mono().FontSize(10).Weight(700).Color("$accent")
 
-	botHud := caution.Panel().Bg("$titlebar").H(gibHudBot).
+	botHud := caution.Panel().Bg("$titlebar").Height(gibHudBot).
 		Anchor(caution.A{Left: caution.Px(0), Bottom: caution.Px(0), Right: caution.Px(0)}).
 		Kids(hairline(caution.A{Top: caution.Px(0)}), caution.VStack().Pad(10).Gap(6).Align("stretch").Anchor(caution.A{
 			Left: caution.Px(14), Right: caution.Px(14), Top: caution.Px(0), Bottom: caution.Px(0)}).Kids(
@@ -315,83 +301,32 @@ func (g *gibson) enter() {
 				g.findLbl),
 			caution.HStack().Gap(12).Align("center").Kids(
 				g.targetL,
-				caution.Panel().Fill(1),
+				caution.Panel().Grow(1),
 				caution.Label("DRAG PAN · SCROLL ZOOM · RIGHT-DRAG ORBIT · CLICK TARGETS · 2×CLICK JACKS IN").
 					Mono().FontSize(9).Color("$inkFaint"))))
 
 	g.overlay = caution.Panel().Bg("#000000").Anchor(fullA(0)).
-		Kids(g.scene, g.glass, topHud, botHud, g.nameLbl)
+		Kids(g.glass, topHud, botHud, g.nameLbl)
+	g.coverApp()
 	g.root.Add(g.overlay)
-	g.refreshHud()
 	g.applyCrt(g.crt())
-
-	g.tweenOrbit(g.vantage(g.orb.az), 1, 0, 900*time.Millisecond, nil)
+	g.load()
 
 	if g.soundOn != nil && g.soundOn() {
 		g.s.Loop(sound.Ambient())
 	}
-
-	g.enterGen++
-	gen := g.enterGen
-	s := g.s
-	go func() {
-		tick := time.NewTicker(16 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			select {
-			case <-s.Done():
-				return
-			case <-tick.C:
-			}
-			stop := false
-			s.Update(func() {
-				if gen != g.enterGen || !g.isOpen() {
-					stop = true
-					return
-				}
-				if g.diving {
-					return
-				}
-
-				if (g.panning || g.orbiting) && time.Since(g.lastAct) > 1200*time.Millisecond {
-					g.panning, g.orbiting = false, false
-				}
-				idle := !g.panning && !g.orbiting && time.Since(g.lastAct).Seconds() > gibIdleSec
-				if idle {
-					if g.idleMode == idleStreet {
-						g.streetStep()
-					} else {
-						g.orbitDrift()
-					}
-				} else {
-					g.idleMode = idleOrbit
-					g.idleSince = time.Now()
-				}
-				g.tgt.clamp()
-				before := g.orb
-				g.orb = lerpOrbit(g.orb, g.tgt, 0.22)
-				g.orb.clamp()
-				moved := math.Abs(g.orb.az-before.az) > 1e-5 ||
-					math.Abs(g.orb.el-before.el) > 1e-5 ||
-					math.Abs(g.orb.dist-before.dist) > 1e-4 ||
-					math.Hypot(g.orb.tx-before.tx, g.orb.tz-before.tz) > 1e-4 ||
-					math.Abs(g.orb.ty-before.ty) > 1e-4
-				if moved {
-					g.cam = g.orb.toPose()
-					g.pushCam(0)
-					if g.panning || g.orbiting || (idle && g.idleMode == idleStreet) {
-						g.hideNameplate()
-					} else if g.sel >= 0 {
-						g.placeNameplate()
-					}
-				}
-			})
-			if stop {
-				return
-			}
-		}
-	}()
 }
+
+func (g *gibson) coverApp() {
+	overlay := g.overlay
+	g.after(overlayFade, func() {
+		if g.overlay == overlay {
+			g.app.Hidden(true)
+		}
+	})
+}
+
+func (g *gibson) uncoverApp() { g.app.Hidden(false) }
 
 func (g *gibson) camGroundAxes() (rx, rz, fx, fz float64) {
 	sa, ca := math.Sin(g.orb.az), math.Cos(g.orb.az)
@@ -407,20 +342,50 @@ func (g *gibson) exit() {
 	if g.soundOn != nil && g.soundOn() {
 		g.s.Stop(sound.Ambient())
 	}
-	g.enterGen++
+	g.halt()
+	g.idleGen++
 	g.tweenGen++
+	g.loadGen++
+	g.uncoverApp()
 	g.overlay.Remove()
 	g.overlay, g.scene, g.glass, g.nameLbl = nil, nil, nil, nil
-	g.diving, g.panning, g.orbiting = false, false, false
+	g.diving, g.waiting, g.panning, g.orbiting = false, false, false, false
+	g.idle, g.catching, g.onCatch = false, false, nil
 }
 
-func (g *gibson) refresh() {
+func (g *gibson) load() {
 	if !g.isOpen() {
 		return
 	}
-	g.buildTowers()
+	g.loadGen++
+	gen := g.loadGen
+	g.tweenGen++
+	g.diving, g.waiting = false, true
+	g.halt()
+	if g.scene != nil {
+		g.take(nil)
+		g.scene.SetUniform("u_dive", 1)
+	}
+	g.hideNameplate()
+	dir := g.cur()
+	c := layoutCity(dir != "/", g.ents())
+	go func() {
+		c.glyphs, c.off, c.length = packTowerText(dir, c.towers)
+		g.post(func() {
+			g.take(func() {
+				if gen == g.loadGen && g.isOpen() {
+					g.install(dir, c)
+				}
+			})
+		})
+	}()
+}
+
+func (g *gibson) install(dir string, c city) {
+	g.dir, g.towers, g.gridG, g.total = dir, c.towers, c.grid, c.total
+	g.searchOn, g.findQuery, g.matches, g.matchIdx = false, "", nil, 0
 	g.sel, g.lastPick = -1, -1
-	g.scene.SetProp("frag", g.fragSrc())
+	g.waiting = false
 
 	az := g.orb.az
 	var start orbit
@@ -436,10 +401,18 @@ func (g *gibson) refresh() {
 	start.clamp()
 	g.orb, g.tgt = start, start
 	g.cam = g.orb.toPose()
-	uni := g.uniforms()
-	uni["u_dive"] = 1
-	g.scene.SetUniforms(uni)
-	g.hideNameplate()
+	g.legA, g.legB = holdLeg(g.orb), holdLeg(g.orb)
+	if g.scene == nil {
+		g.scene = caution.Shader(caution.FX{Frag: sceneFrag, Animate: true, Uniforms: g.uniforms(), Arrays: c.arrays()}).
+			Frame(0, gibHudTop, g.w, g.h)
+		g.overlay.Insert(0, g.scene)
+	} else {
+		g.scene.SetUniforms(g.uniforms())
+		for name, values := range c.arrays() {
+			g.scene.SetArray(name, values)
+		}
+	}
+	g.scene.SetUniform("u_dive", 1)
 	g.refreshHud()
 	g.tweenOrbit(g.vantage(az), 1, 0, 900*time.Millisecond, nil)
 }
@@ -449,15 +422,17 @@ func (g *gibson) relayout() {
 		return
 	}
 	g.w, g.h = g.sceneDims()
-	g.scene.Frame(0, gibHudTop, g.w, g.h)
+	if g.scene != nil {
+		g.scene.Frame(0, gibHudTop, g.w, g.h)
+	}
 	g.glass.Frame(0, gibHudTop, g.w, g.h)
 	g.placeNameplate()
 }
 
-func (g *gibson) applyCrt(frag string, animate bool, curve float64) {
-	g.crtCurve = curve
+func (g *gibson) applyCrt(m crtMode) {
+	g.crtCurve = m.curve()
 	if g.isOpen() {
-		g.overlay.SetProp("effect", map[string]any{"frag": frag, "animate": animate})
+		m.apply(g.overlay)
 	}
 }
 
@@ -483,13 +458,13 @@ func (g *gibson) barrelInv(px, py float64) (float64, float64) {
 }
 
 func (g *gibson) setTint(theme string) {
-	if g.isOpen() {
+	if g.scene != nil {
 		g.scene.SetUniforms(accentRGB(theme))
 	}
 }
 
 func (g *gibson) refreshHud() {
-	g.sector.SetText("SECTOR: " + strings.ToUpper(g.cur()))
+	g.sector.SetText("SECTOR: " + strings.ToUpper(g.dir))
 	n := len(g.towers)
 	if g.hasPortal() {
 		n--
@@ -505,27 +480,44 @@ func (g *gibson) refreshHud() {
 	}
 }
 
-func (g *gibson) hasPortal() bool { return g.cur() != "/" }
+func (g *gibson) hasPortal() bool { return g.dir != "/" }
 
-func (g *gibson) buildTowers() {
-	var list []entry
-	for _, e := range g.ents() {
-		if e.name != ".." {
-			list = append(list, e)
-		}
+func (g *gibson) goUp() {
+	if !g.busy() {
+		g.open(filepath.Dir(g.dir), nil)
 	}
-	g.total = len(list)
+}
 
+type city struct {
+	towers              []tower
+	grid                int
+	total               int
+	glyphs, off, length []float32
+}
+
+func (c city) arrays() map[string][]float32 {
+	n := len(c.towers)
+	h, w, k := make([]float32, n), make([]float32, n), make([]float32, n)
+	for i, t := range c.towers {
+		h[i], w[i], k[i] = float32(t.hh), float32(t.hw), float32(t.kind)
+	}
+	return map[string][]float32{"H": h, "W": w, "K": k, "TO": c.off, "TL": c.length, "TXT": c.glyphs}
+}
+
+func layoutCity(portal bool, ents []entry) city {
 	var dirs, files []entry
-	for _, e := range list {
-		if e.dir {
+	for _, e := range ents {
+		switch {
+		case e.name == "..":
+		case e.dir:
 			dirs = append(dirs, e)
-		} else {
+		default:
 			files = append(files, e)
 		}
 	}
+	c := city{total: len(dirs) + len(files)}
 	sort.SliceStable(files, func(i, j int) bool { return files[i].size > files[j].size })
-	picked := append(append([]entry{}, dirs...), files...)
+	picked := append(dirs, files...)
 	if len(picked) > gibMaxTow {
 		picked = picked[:gibMaxTow]
 	}
@@ -538,28 +530,27 @@ func (g *gibson) buildTowers() {
 	}
 
 	n := len(picked)
-	if g.hasPortal() {
+	if portal {
 		n++
 	}
-	G := int(math.Ceil(math.Sqrt(float64(max(n, 1)))))
-	g.gridG = max(G, 1)
+	c.grid = max(int(math.Ceil(math.Sqrt(float64(n)))), 1)
 
 	slot := func(i int) (cx, cz float64) {
-		col, row := i%g.gridG, i/g.gridG
-		return (float64(col) + 0.5 - float64(g.gridG)*0.5) * gibCell,
-			(float64(row) + 0.5 - float64(g.gridG)*0.5) * gibCell
+		col, row := i%c.grid, i/c.grid
+		return (float64(col) + 0.5 - float64(c.grid)*0.5) * gibCell,
+			(float64(row) + 0.5 - float64(c.grid)*0.5) * gibCell
 	}
 
 	portalSlot := -1
-	if g.hasPortal() {
-		portalSlot = min((g.gridG/2)*g.gridG+g.gridG/2, n-1)
+	if portal {
+		portalSlot = min((c.grid/2)*c.grid+c.grid/2, n-1)
 	}
-	g.towers = make([]tower, n)
+	c.towers = make([]tower, n)
 	ei := 0
 	for i := 0; i < n; i++ {
 		cx, cz := slot(i)
 		if i == portalSlot {
-			g.towers[i] = tower{name: "..", kind: kindPortal, cx: cx, cz: cz, hw: 0.45, hh: 3.3}
+			c.towers[i] = tower{name: "..", kind: kindPortal, cx: cx, cz: cz, hw: 0.45, hh: towerMaxHH}
 			continue
 		}
 		e := picked[ei]
@@ -567,143 +558,143 @@ func (g *gibson) buildTowers() {
 		t := tower{ent: e, name: e.name, cx: cx, cz: cz}
 		switch {
 		case e.dir:
-			t.kind, t.hw, t.hh = kindDir, 1.15, 2.5
+			t.kind, t.hw, t.hh = kindDir, towerMaxHW, 2.5
 		case e.link:
 			t.kind, t.hw, t.hh = kindLink, 0.55, 0.9
 		default:
 			nrm := math.Log1p(float64(e.size)) / math.Log1p(float64(maxSz))
 			t.kind, t.hw, t.hh = kindFile, 0.55+0.5*nrm, 0.45+2.1*nrm
 		}
-		g.towers[i] = t
+		c.towers[i] = t
 	}
-	g.txtWords, g.txtOff, g.txtLen = packTowerText(g.cur(), g.towers)
-
-	g.searchOn, g.findQuery, g.matches, g.matchIdx = false, "", nil, 0
-	g.matchFlags = make([]float64, len(g.towers))
+	return c
 }
 
 func (g *gibson) orbitR() float64 { return float64(g.gridG)*3.0 + 7.0 }
 
 func (g *gibson) uniforms() map[string]float64 {
 	u := accentRGB(g.theme())
-	u["u_px"], u["u_py"], u["u_pz"] = g.cam.px, g.cam.py, g.cam.pz
-	u["u_yaw"], u["u_pitch"] = g.cam.yaw, g.cam.pitch
+	u[caution.UFPS] = sceneFPS
+	u[caution.URate] = 0
+	g.legA.uniforms("a", u)
+	g.legB.uniforms("b", u)
+	u["u_grid"] = float64(g.gridG)
 	u["u_sel"] = float64(g.sel)
 	u["u_dive"] = 0
+	u["u_find"] = 0
 	if g.searchOn {
 		u["u_find"] = 1
-	} else {
-		u["u_find"] = 0
+	}
+	for k, v := range matchUniforms(g.matches) {
+		u[k] = v
 	}
 	return u
 }
 
+const matchBits = 24
+
+func matchUniforms(matches []int) map[string]float64 {
+	var w [(gibMaxTow + matchBits) / matchBits]uint32
+	for _, i := range matches {
+		w[i/matchBits] |= 1 << (i % matchBits)
+	}
+	return map[string]float64{"u_m0": float64(w[0]), "u_m1": float64(w[1]), "u_m2": float64(w[2])}
+}
+
 func (g *gibson) pushCam(fade float64) {
-	g.scene.SetUniforms(map[string]float64{
-		"u_px": g.cam.px, "u_py": g.cam.py, "u_pz": g.cam.pz,
-		"u_yaw": g.cam.yaw, "u_pitch": g.cam.pitch,
-		"u_dive": fade,
-	})
+	u := map[string]float64{"u_dive": fade}
+	for i, v := range g.orb.vals() {
+		u["u_bp"+strconv.Itoa(i)] = v
+	}
+	g.scene.SetUniforms(u)
 }
 
 func (g *gibson) tweenOrbit(to orbit, fadeFrom, fadeTo float64, dur time.Duration, then func()) {
+	g.halt()
 	g.tweenGen++
 	gen := g.tweenGen
-	from := g.orb
 	g.diving = true
-	s := g.s
-	go func() {
-		steps := max(1, int(dur/(16*time.Millisecond)))
-		for i := 1; i <= steps; i++ {
-			select {
-			case <-s.Done():
-				return
-			case <-time.After(16 * time.Millisecond):
-			}
-			t := float64(i) / float64(steps)
-			t = t * t * (3 - 2*t)
-			s.Update(func() {
-				if gen != g.tweenGen || !g.isOpen() {
-					return
-				}
-				g.orb = lerpOrbit(from, to, t)
-				g.cam = g.orb.toPose()
-				g.pushCam(fadeFrom + (fadeTo-fadeFrom)*t)
-			})
+	g.take(func() {
+		if gen == g.tweenGen {
+			go g.tween(gen, g.orb, to, fadeFrom, fadeTo, dur, then)
 		}
-		s.Update(func() {
-			if gen != g.tweenGen {
-				return
-			}
-			g.orb, g.tgt = to, to
-			g.cam = g.orb.toPose()
-			g.diving = false
-			g.lastAct = time.Now()
-			if then != nil && g.isOpen() {
-				then()
-			}
-		})
-	}()
+	})
 }
 
-func (g *gibson) fragSrc() string {
-	n := len(g.towers)
-	al := max(n, 1) // pad to >=1: zero-length arrays are illegal GLSL
-	var H, W, K, MF strings.Builder
-	for i := 0; i < al; i++ {
-		if i > 0 {
-			H.WriteString(", ")
-			W.WriteString(", ")
-			K.WriteString(", ")
-			MF.WriteString(", ")
+func (g *gibson) tween(gen int, from, to orbit, fadeFrom, fadeTo float64, dur time.Duration, then func()) {
+	steps := max(1, int(dur/(16*time.Millisecond)))
+	for i := 1; i <= steps; i++ {
+		select {
+		case <-g.done:
+			return
+		case <-time.After(16 * time.Millisecond):
 		}
-		if i < n {
-			fmt.Fprintf(&H, "%.4f", g.towers[i].hh)
-			fmt.Fprintf(&W, "%.4f", g.towers[i].hw)
-			fmt.Fprintf(&K, "%.1f", float64(g.towers[i].kind))
-		} else {
-			H.WriteString("0.0")
-			W.WriteString("0.0")
-			K.WriteString("0.0")
-		}
-		mf := 0.0
-		if i < n && i < len(g.matchFlags) {
-			mf = g.matchFlags[i]
-		}
-		fmt.Fprintf(&MF, "%.1f", mf)
+		t := float64(i) / float64(steps)
+		t = t * t * (3 - 2*t)
+		g.post(func() {
+			if gen != g.tweenGen || !g.isOpen() {
+				return
+			}
+			g.orb = lerpOrbit(from, to, t)
+			g.cam = g.orb.toPose()
+			g.pushCam(fadeFrom + (fadeTo-fadeFrom)*t)
+		})
 	}
-	txN, txS := glslUints(g.txtWords)
-	toN, toS := glslInts(g.txtOff)
-	tlN, tlS := glslInts(g.txtLen)
+	g.post(func() {
+		if gen != g.tweenGen {
+			return
+		}
+		g.orb, g.tgt = to, to
+		g.cam = g.orb.toPose()
+		g.diving = false
+		g.lastAct = time.Now()
+		if !g.isOpen() {
+			return
+		}
+		if then != nil {
+			then()
+		}
+		if !g.busy() {
+			g.drive()
+		}
+	})
+}
+
+var sceneFrag = sceneSource()
+
+func sceneSource() string {
 	ftN, ftS := glslUints(fontBits[:])
 	return fmt.Sprintf(`
-const int N = %d;
-const int G = %d;
-const float H[%d] = float[%d](%s);
-const float W[%d] = float[%d](%s);
-const float K[%d] = float[%d](%s);
-const float MF[%d] = float[%d](%s);
-const int TO[%d] = int[%d](%s);
-const int TL[%d] = int[%d](%s);
-const uint TXT[%d] = uint[%d](%s);
+const float LENS = %.6f;
+const float MAXHW = %.4f;
+const float MAXHH = %.4f;
 const uint FONT[%d] = uint[%d](%s);
 
 float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
 
 vec2 cellCenter(int i) {
-  int col = i - (i / G) * G;
-  int row = i / G;
-  return (vec2(float(col), float(row)) + 0.5 - float(G) * 0.5) * 4.0;
+  int g = int(u_grid);
+  int col = i - (i / g) * g;
+  int row = i / g;
+  return (vec2(float(col), float(row)) + 0.5 - u_grid * 0.5) * 4.0;
 }
 
 // towerChar is char k of tower i's crawl (0 = space), wrapping over its text
 int towerChar(int i, int k) {
-  int len = TL[i];
+  int len = int(TL(i));
   if (len <= 0) return 0;
   k = k %% len;
   if (k < 0) k += len;
-  int b = TO[i] + k;
-  return int((TXT[b / 4] >> uint(8 * (b %% 4))) & 255u);
+  return int(TXT(int(TO(i)) + k));
+}
+
+float glide(float p, float v, float b, float c, float k, float t, float le) {
+  return p + v * t + b * exp(-t / k) + c * le;
+}
+
+bool matchBit(int i) {
+  float w = (i < 24) ? u_m0 : ((i < 48) ? u_m1 : u_m2);
+  return ((int(w) >> (i %% 24)) & 1) == 1;
 }
 
 // fontPix samples the baked 7x13 font: bit = row*7+col, 3 uints per glyph
@@ -715,16 +706,18 @@ bool fontPix(int ch, int px, int py) {
 vec4 shadeTower(int i, vec3 p, vec3 tint) {
   vec2 c = cellCenter(i);
   vec2 l = p.xz - c;
-  float hh = H[i];
-  float kind = K[i];
+  float hh = H(i);
+  float hw = W(i);
+  float kind = K(i);
   vec3 base = tint;
   if (kind > 2.5)      base = vec3(0.98, 0.98, 0.98);
   else if (kind > 1.5) base = mix(tint, tint.gbr, 0.55);
   else if (kind < 0.5) base = mix(tint, vec3(0.80, 0.80, 0.80), 0.30);
   if (kind < 0.5) base *= 0.78; // files dimmer than dirs: sealed data vs an enterable node
 
-  float matched = (u_find > 0.5 && MF[i] > 0.5) ? 1.0 : 0.0;
-  float ghost   = (u_find > 0.5 && MF[i] < 0.5 && kind < 2.5) ? 1.0 : 0.0;
+  bool hit = matchBit(i);
+  float matched = (u_find > 0.5 && hit) ? 1.0 : 0.0;
+  float ghost   = (u_find > 0.5 && !hit && kind < 2.5) ? 1.0 : 0.0;
   base *= mix(1.0, 0.12, ghost);
   float mglow = matched * (0.30 + 0.18 * sin(u_time * 3.0));
 
@@ -738,7 +731,7 @@ vec4 shadeTower(int i, vec3 p, vec3 tint) {
   if (p.y >= 2.0 * hh - 0.02) {
     // roofs read the kind from the top-down camera: dir = lit pad with a center
     // cross, file = dim sealed lid, link/portal = plain cap
-    vec2 rl = l / max(W[i], 0.001);
+    vec2 rl = l / max(hw, 0.001);
     float roofLit = 0.5;
     if (kind > 0.5 && kind < 1.5) {
       float cross = max(smoothstep(0.11, 0.0, abs(rl.x)), smoothstep(0.11, 0.0, abs(rl.y)));
@@ -753,12 +746,12 @@ vec4 shadeTower(int i, vec3 p, vec3 tint) {
   int faceId = (abs(l.x) > abs(l.y)) ? (l.x > 0.0 ? 0 : 1) : (l.y > 0.0 ? 2 : 3);
   float fu = (faceId == 0) ? -l.y : (faceId == 1) ? l.y : (faceId == 2) ? l.x : -l.x;
 
-  float eu = W[i] - abs(fu);
+  float eu = hw - abs(fu);
   float ev = min(p.y, 2.0 * hh - p.y);
   float edge = smoothstep(0.10, 0.02, min(eu, ev));
 
-  float sfu = fu + W[i];
-  int cols = max(int(floor(2.0 * W[i] / 0.16)), 1);
+  float sfu = fu + hw;
+  int cols = max(int(floor(2.0 * hw / 0.16)), 1);
   int ccol = int(floor(sfu / 0.16));
   float scr = u_time * (0.35 + 0.6 * hash21(vec2(float(i), 51.0)));
   float vv = (2.0 * hh - p.y) / 0.26 + scr;
@@ -829,7 +822,7 @@ vec3 pcbFloor(vec2 xz, vec3 tint, float fine) {
   float pkN = tN * smoothstep(0.86, 0.99, fract(p.y * 0.5 - u_time * spd + hash21(n + 13.0)));
   colf += (tint * 0.6 + vec3(0.4, 0.4, 0.4)) * (pkE + pkN) * fine;
 
-  vec2 qq = xz / 4.0 + float(G) * 0.5;
+  vec2 qq = xz / 4.0 + u_grid * 0.5;
   vec2 cf = fract(qq);
   vec2 lb = (cf - 0.5) * 4.0;
   float bus = smoothstep(0.09, 0.0, min(2.0 - abs(lb.x), 2.0 - abs(lb.y)));
@@ -837,13 +830,24 @@ vec3 pcbFloor(vec2 xz, vec3 tint, float fine) {
   return colf;
 }
 
+vec2 slab(vec3 lo, vec3 hi, vec3 ro, vec3 ird) {
+  vec3 ta = (lo - ro) * ird;
+  vec3 tb = (hi - ro) * ird;
+  vec3 tn = min(ta, tb);
+  vec3 tf = max(ta, tb);
+  return vec2(max(max(tn.x, tn.y), tn.z), min(min(tf.x, tf.y), tf.z));
+}
+
+bool misses(vec2 s, float limit) { return s.x > s.y || s.y <= 0.0 || s.x >= limit; }
+
 vec4 effect(vec2 uv) {
   vec2 sc = uv * 2.0 - 1.0;
   sc.x *= u_res.x / u_res.y;
   sc.y = -sc.y;
-  vec3 ro = vec3(u_px, u_py, u_pz);
-  float cp = cos(u_pitch);
-  vec3 fwd = normalize(vec3(sin(u_yaw) * cp, sin(u_pitch), cos(u_yaw) * cp));
+%s  float ce = cos(o5);
+  vec3 away = vec3(ce * sin(o4), sin(o5), ce * cos(o4));
+  vec3 ro = vec3(o0, o1, o2) + o3 * away;
+  vec3 fwd = -away;
   vec3 rgt = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
   vec3 up = cross(rgt, fwd);
   vec3 rd = normalize(fwd * 1.55 + rgt * sc.x + up * sc.y);
@@ -859,20 +863,26 @@ vec4 effect(vec2 uv) {
   // track the 4 nearest tower hits (insertion sort) to composite as front-to-back glass
   float t0 = 1e9; float t1w = 1e9; float t2w = 1e9; float t3 = 1e9;
   int i0 = -1; int i1 = -1; int i2 = -1; int i3 = -1;
-  for (int i = 0; i < N; i++) {
-    if (H[i] <= 0.0) continue;
-    vec2 c = cellCenter(i);
-    vec3 ta = (vec3(c.x - W[i], 0.0, c.y - W[i]) - ro) * ird;
-    vec3 tb = (vec3(c.x + W[i], 2.0 * H[i], c.y + W[i]) - ro) * ird;
-    vec3 tn = min(ta, tb);
-    vec3 tf = max(ta, tb);
-    float tnear = max(max(tn.x, tn.y), tn.z);
-    float tfar = min(min(tf.x, tf.y), tf.z);
-    if (!(tnear <= tfar && tfar > 0.0 && tnear > 0.01)) continue;
-    if (tnear < t0)       { t3 = t2w; i3 = i2; t2w = t1w; i2 = i1; t1w = t0; i1 = i0; t0 = tnear; i0 = i; }
-    else if (tnear < t1w) { t3 = t2w; i3 = i2; t2w = t1w; i2 = i1; t1w = tnear; i1 = i; }
-    else if (tnear < t2w) { t3 = t2w; i3 = i2; t2w = tnear; i2 = i; }
-    else if (tnear < t3)  { t3 = tnear; i3 = i; }
+  int n = int(H_n);
+  int g = int(u_grid);
+  float side = u_grid * 2.0 - 2.0 + MAXHW;
+  for (int row = 0; row < g; row++) {
+    float cz = (float(row) + 0.5 - u_grid * 0.5) * 4.0;
+    if (misses(slab(vec3(-side, 0.0, cz - MAXHW), vec3(side, 2.0 * MAXHH, cz + MAXHW), ro, ird), t3)) continue;
+    for (int col = 0; col < g; col++) {
+      int i = row * g + col;
+      if (i >= n) break;
+      float cx = (float(col) + 0.5 - u_grid * 0.5) * 4.0;
+      if (misses(slab(vec3(cx - MAXHW, 0.0, cz - MAXHW), vec3(cx + MAXHW, 2.0 * MAXHH, cz + MAXHW), ro, ird), t3)) continue;
+      float hw = W(i);
+      vec2 hit = slab(vec3(cx - hw, 0.0, cz - hw), vec3(cx + hw, 2.0 * H(i), cz + hw), ro, ird);
+      float tnear = hit.x;
+      if (!(tnear <= hit.y && hit.y > 0.0 && tnear > 0.01)) continue;
+      if (tnear < t0)       { t3 = t2w; i3 = i2; t2w = t1w; i2 = i1; t1w = t0; i1 = i0; t0 = tnear; i0 = i; }
+      else if (tnear < t1w) { t3 = t2w; i3 = i2; t2w = t1w; i2 = i1; t1w = tnear; i1 = i; }
+      else if (tnear < t2w) { t3 = t2w; i3 = i2; t2w = tnear; i2 = i; }
+      else if (tnear < t3)  { t3 = tnear; i3 = i; }
+    }
   }
   float tFloor = 1e9;
   if (rd.y < -1e-4) tFloor = -ro.y / rd.y;
@@ -906,9 +916,7 @@ vec4 effect(vec2 uv) {
   col = mix(col, vec3(0.0, 0.0, 0.0), clamp(u_dive, 0.0, 1.0));
   return vec4(col, 1.0);
 }`,
-		n, g.gridG,
-		al, al, H.String(), al, al, W.String(), al, al, K.String(), al, al, MF.String(),
-		toN, toN, toS, tlN, tlN, tlS, txN, txN, txS, ftN, ftN, ftS)
+		1/lensLag, towerMaxHW, towerMaxHH, ftN, ftN, ftS, cameraGLSL())
 }
 
 func (g *gibson) camera() (ro, fwd, rgt, up vec3) {
@@ -984,17 +992,15 @@ func (g *gibson) projectTop(t tower) (float64, float64, bool) {
 // onLeftDown records the press but does not select yet: a press that starts
 // moving is a pan, and only a release without movement (onLeftUp) selects
 func (g *gibson) onLeftDown(x, y float64) {
-	if !g.isOpen() || g.diving {
-		return
-	}
-	g.lastAct = time.Now()
-	g.panning = true
-	g.dragMoved = false
-	g.dragX, g.dragY = x, y
+	g.steer(func() {
+		g.panning = true
+		g.dragMoved = false
+		g.dragX, g.dragY = x, y
+	})
 }
 
 func (g *gibson) onPan(x, y float64) {
-	if !g.isOpen() || g.diving || !g.panning {
+	if !g.isOpen() || g.busy() || !g.panning {
 		return
 	}
 	g.lastAct = time.Now()
@@ -1011,40 +1017,38 @@ func (g *gibson) onPan(x, y float64) {
 }
 
 func (g *gibson) onLeftUp(x, y float64) {
-	g.panning = false
-	if !g.isOpen() || g.diving || g.dragMoved {
-		return
-	}
-	idx := g.pickTower(x, y)
-	now := time.Now()
-	if idx >= 0 && idx == g.lastPick && now.Sub(g.lastPickAt) < gibDblMs {
-		g.lastPickAt = time.Time{}
-		g.activateTower(idx)
-		return
-	}
-	g.lastPick, g.lastPickAt = idx, now
-	g.selectTower(idx)
+	g.take(func() {
+		g.panning = false
+		if !g.isOpen() || g.busy() || g.dragMoved {
+			return
+		}
+		idx := g.pickTower(x, y)
+		now := time.Now()
+		if idx >= 0 && idx == g.lastPick && now.Sub(g.lastPickAt) < gibDblMs {
+			g.lastPickAt = time.Time{}
+			g.activateTower(idx)
+			return
+		}
+		g.lastPick, g.lastPickAt = idx, now
+		g.selectTower(idx)
+	})
 }
 
 func (g *gibson) onZoom(x, y, dy float64) {
-	if !g.isOpen() || g.diving {
-		return
-	}
-	g.lastAct = time.Now()
-	g.tgt.dist = clampF(g.tgt.dist*math.Exp(dy*0.0016), gibMinDist, gibMaxDist)
+	g.steer(func() {
+		g.tgt.dist = clampF(g.tgt.dist*math.Exp(dy*0.0016), gibMinDist, gibMaxDist)
+	})
 }
 
 func (g *gibson) onRightDown(x, y float64) {
-	if !g.isOpen() || g.diving {
-		return
-	}
-	g.lastAct = time.Now()
-	g.orbiting = true
-	g.dragX, g.dragY = x, y
+	g.steer(func() {
+		g.orbiting = true
+		g.dragX, g.dragY = x, y
+	})
 }
 
 func (g *gibson) onOrbit(x, y float64) {
-	if !g.isOpen() || g.diving || !g.orbiting {
+	if !g.isOpen() || g.busy() || !g.orbiting {
 		return
 	}
 	g.lastAct = time.Now()
@@ -1066,7 +1070,7 @@ func (g *gibson) selectTower(idx int) {
 	t := g.towers[idx]
 	switch t.kind {
 	case kindPortal:
-		g.targetL.SetText("TARGET: [UPLINK] " + strings.ToUpper(filepath.Dir(g.cur())))
+		g.targetL.SetText("TARGET: [UPLINK] " + strings.ToUpper(filepath.Dir(g.dir)))
 	case kindDir:
 		g.targetL.SetText("TARGET: " + strings.ToUpper(t.name) + " · DIR")
 	default:
@@ -1081,14 +1085,13 @@ func (g *gibson) selectTower(idx int) {
 
 func (g *gibson) activateTower(idx int) {
 	t := g.towers[idx]
-	switch t.kind {
-	case kindPortal:
-		g.diveTo(filepath.Dir(g.cur()), t, true)
-	case kindDir:
-		g.diveTo(filepath.Join(g.cur(), t.name), t, false)
+	switch {
+	case t.kind == kindPortal:
+		g.diveTo(filepath.Dir(g.dir), t, true)
+	case t.ent.opensDir():
+		g.diveTo(filepath.Join(g.dir, t.name), t, false)
 	default:
-		fi := t.ent
-		g.view(fi, false)
+		g.view(g.dir, t.ent, false)
 	}
 }
 
@@ -1107,15 +1110,21 @@ func (g *gibson) diveTo(path string, t tower, up bool) {
 		if up {
 			g.entryStyle = entryUp
 		}
-		if !g.nav(path) {
+		g.waiting = true
+		g.open(path, func(err error) {
+			// on success the app has already started the next city's load
+			if err == nil || !g.isOpen() {
+				return
+			}
+			g.waiting = false
 			g.entryStyle = entryDefault
 			g.tweenOrbit(g.vantage(g.orb.az), 1, 0, 500*time.Millisecond, nil)
-		}
+		})
 	})
 }
 
 func (g *gibson) placeNameplate() {
-	if !g.isOpen() || g.sel < 0 || g.sel >= len(g.towers) {
+	if !g.isOpen() || g.idle || g.sel < 0 || g.sel >= len(g.towers) {
 		return
 	}
 	t := g.towers[g.sel]
@@ -1151,12 +1160,30 @@ func (g *gibson) runGibCmd(line string) {
 		return
 	}
 	if strings.HasPrefix(line, "/") {
-		g.runFind(strings.TrimSpace(line[1:]))
+		if !g.waiting {
+			g.runFind(strings.TrimSpace(line[1:]))
+		}
 		return
 	}
 	fields := strings.Fields(line)
 	verb := strings.ToLower(fields[0])
 	arg := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
+	switch verb {
+	case "up", "..":
+		g.goUp()
+		return
+	case "surface", "exit", "quit":
+		g.exit()
+		return
+	case "cd", "home", "root", "help", "?", "crt", "hidden", "dotfiles", "pwd", "ls", "refresh", "rescan":
+		if g.cmd != nil {
+			g.cmd(line)
+		}
+		return
+	}
+	if g.waiting {
+		return
+	}
 	switch verb {
 	case "find", "f", "grep", "search":
 		g.runFind(arg)
@@ -1167,23 +1194,13 @@ func (g *gibson) runGibCmd(line string) {
 	case "clear", "unfind":
 		g.clearFind()
 		g.selectTower(-1)
-	case "up", "..":
-		if !g.diving {
-			g.nav(filepath.Dir(g.cur()))
-		}
-	case "surface", "exit", "quit":
-		g.exit()
-	case "cd", "home", "root", "help", "?", "crt", "hidden", "dotfiles", "pwd", "ls", "refresh", "rescan":
-		if g.cmd != nil {
-			g.cmd(line)
-		}
 	default:
 		g.runFind(line)
 	}
 }
 
 func (g *gibson) runFind(q string) {
-	if !g.isOpen() {
+	if !g.isOpen() || g.waiting {
 		return
 	}
 	q = strings.ToLower(strings.TrimSpace(q))
@@ -1191,7 +1208,21 @@ func (g *gibson) runFind(q string) {
 		g.clearFind()
 		return
 	}
-	g.matchFlags = make([]float64, len(g.towers))
+	if !g.mark(q) {
+		g.scene.SetUniform("u_find", 0)
+		g.findLbl.SetText("NO MATCH: " + strings.ToUpper(q))
+		return
+	}
+	find := matchUniforms(g.matches)
+	find["u_find"] = 1
+	g.scene.SetUniforms(find)
+	g.updateFindLbl()
+	g.selectTower(g.matches[0])
+	g.hideNameplate()
+	g.frameTower(g.matches[0])
+}
+
+func (g *gibson) mark(q string) bool {
 	g.matches = g.matches[:0]
 	for i, t := range g.towers {
 		if t.kind == kindPortal {
@@ -1199,24 +1230,12 @@ func (g *gibson) runFind(q string) {
 		}
 		if strings.Contains(strings.ToLower(t.name), q) {
 			g.matches = append(g.matches, i)
-			g.matchFlags[i] = 1
 		}
 	}
 	g.findQuery = q
-	if len(g.matches) == 0 {
-		g.searchOn = false
-		g.scene.SetUniform("u_find", 0)
-		g.findLbl.SetText("NO MATCH: " + strings.ToUpper(q))
-		return
-	}
-	g.searchOn = true
 	g.matchIdx = 0
-	g.scene.SetProp("frag", g.fragSrc())
-	g.scene.SetUniform("u_find", 1)
-	g.updateFindLbl()
-	g.selectTower(g.matches[0])
-	g.hideNameplate()
-	g.frameTower(g.matches[0])
+	g.searchOn = len(g.matches) > 0
+	return g.searchOn
 }
 
 func (g *gibson) cycleMatch(delta int) {
@@ -1248,199 +1267,22 @@ func (g *gibson) updateFindLbl() {
 }
 
 func (g *gibson) frameTower(idx int) {
-	if idx < 0 || idx >= len(g.towers) {
-		return
-	}
-	t := g.towers[idx]
-	to := orbit{
-		tx: t.cx, ty: t.hh, tz: t.cz,
-		dist: clampF(t.hw*3.0+9.0, gibMinDist, gibMaxDist),
-		az:   g.orb.az, el: 0.5,
-	}
-	g.tweenOrbit(to, 0, 0, 700*time.Millisecond, func() {
-		if g.sel >= 0 {
-			g.placeNameplate()
+	g.take(func() {
+		if idx < 0 || idx >= len(g.towers) {
+			return
 		}
+		t := g.towers[idx]
+		to := orbit{
+			tx: t.cx, ty: t.hh, tz: t.cz,
+			dist: clampF(t.hw*3.0+9.0, gibMinDist, gibMaxDist),
+			az:   g.orb.az, el: 0.5,
+		}
+		g.tweenOrbit(to, 0, 0, 700*time.Millisecond, func() {
+			if g.sel >= 0 {
+				g.placeNameplate()
+			}
+		})
 	})
-}
-
-func gibDwell() time.Duration {
-	return time.Duration(5000+rand.Intn(4500)) * time.Millisecond
-}
-
-func (g *gibson) orbitDrift() {
-	g.tgt.az += 0.0016
-	home := g.vantage(g.tgt.az)
-	g.tgt.tx += (home.tx - g.tgt.tx) * 0.01
-	g.tgt.ty += (home.ty - g.tgt.ty) * 0.01
-	g.tgt.tz += (home.tz - g.tgt.tz) * 0.01
-	g.tgt.dist += (home.dist - g.tgt.dist) * 0.01
-	g.tgt.el += (home.el - g.tgt.el) * 0.01
-	if g.gridG >= 3 && time.Since(g.idleSince) >= g.orbitDwell {
-		if rand.Float64() < 0.72 {
-			g.beginStreetRun()
-		} else {
-			g.idleSince = time.Now()
-			g.orbitDwell = gibDwell()
-		}
-	}
-}
-
-func (g *gibson) beginStreetRun() {
-	G := g.gridG
-	if G < 3 {
-		g.idleSince = time.Now()
-		g.orbitDwell = gibDwell()
-		return
-	}
-	g.idleMode = idleStreet
-	g.idleSince = time.Now()
-	g.stHalf = float64(G)*gibCell*0.5 + gibCell*1.3
-	g.stLegs = 2 + rand.Intn(2)
-	g.stExiting = false
-	secs := 9.0 + rand.Float64()*4.0
-	g.stSpeed = (2.0 * g.stHalf) / (secs * 60.0)
-	g.stEl, g.stTy = 0.085, 1.35
-	g.stDist = clampF(gibCell*2.0, 6.5, 12.0)
-	lanes := g.lanes()
-	axis := rand.Intn(2)
-	lane := lanes[rand.Intn(len(lanes))]
-	x, z := g.tgt.tx, g.tgt.tz
-	if axis == 1 {
-		x = lane
-	} else {
-		z = lane
-	}
-	along := z
-	if axis == 0 {
-		along = x
-	}
-	dir, ok := g.pickDir(along)
-	if !ok {
-		dir = 1
-	}
-	g.startLeg(x, z, axis, dir)
-}
-
-func (g *gibson) streetAz() float64 {
-	if g.stAxis == 1 {
-		if g.stDir > 0 {
-			return math.Pi
-		}
-		return 0
-	}
-	if g.stDir > 0 {
-		return -math.Pi / 2
-	}
-	return math.Pi / 2
-}
-
-func (g *gibson) lanes() []float64 {
-	G := g.gridG
-	out := make([]float64, 0, G-1)
-	for j := 1; j < G; j++ {
-		out = append(out, (float64(j)-float64(G)*0.5)*gibCell)
-	}
-	return out
-}
-
-// laneAhead picks the FARTHEST interior cross-street ahead, so a leg is a long
-// cruise instead of a quick hop to the next gap
-func (g *gibson) laneAhead(pos, dir float64) (end float64, ok bool) {
-	lead := gibCell * 0.5
-	best, found := 0.0, false
-	for _, lc := range g.lanes() {
-		d := (lc - pos) * dir
-		if d >= lead && (!found || d > (best-pos)*dir) {
-			best, found = lc, true
-		}
-	}
-	if !found {
-		return g.stHalf * dir, false
-	}
-	return best, true
-}
-
-// pickDir chooses a direction that still has a cross-street ahead, so a turn
-// keeps the tour among the towers instead of out over the empty grid
-func (g *gibson) pickDir(pos float64) (float64, bool) {
-	var ok []float64
-	for _, d := range []float64{1, -1} {
-		if _, has := g.laneAhead(pos, d); has {
-			ok = append(ok, d)
-		}
-	}
-	if len(ok) == 0 {
-		return 0, false
-	}
-	return ok[rand.Intn(len(ok))], true
-}
-
-func (g *gibson) streetPoint() (x, z float64) {
-	if g.stAxis == 1 {
-		return g.stLane, g.stPos
-	}
-	return g.stPos, g.stLane
-}
-
-func (g *gibson) startLeg(x, z float64, axis int, dir float64) {
-	g.stAxis, g.stDir = axis, dir
-	if axis == 1 {
-		g.stLane, g.stPos = x, z
-	} else {
-		g.stLane, g.stPos = z, x
-	}
-	end, ok := g.laneAhead(g.stPos, dir)
-	g.stEnd, g.stAtExit = end, !ok
-	g.stAz = g.streetAz()
-}
-
-// beginStreetExit ends the tour with a forward climb
-func (g *gibson) beginStreetExit() {
-	g.stExiting = true
-	g.stEnd = g.stHalf * g.stDir
-	g.stEl, g.stTy = 0.52, 2.0
-	g.stDist = g.orbitR() * 1.1
-}
-
-func (g *gibson) streetStep() {
-	g.stPos += g.stSpeed * g.stDir
-	if g.stAxis == 1 {
-		g.tgt.tx += (g.stLane - g.tgt.tx) * 0.05
-		g.tgt.tz += (g.stPos - g.tgt.tz) * 0.20
-	} else {
-		g.tgt.tz += (g.stLane - g.tgt.tz) * 0.05
-		g.tgt.tx += (g.stPos - g.tgt.tx) * 0.20
-	}
-	g.tgt.ty += (g.stTy - g.tgt.ty) * 0.05
-	g.tgt.dist += (g.stDist - g.tgt.dist) * 0.05
-	g.tgt.el += (g.stEl - g.tgt.el) * 0.05
-	g.tgt.az += wrapAngle(g.stAz-g.tgt.az) * 0.05
-
-	if g.stExiting {
-		if g.tgt.el > 0.47 {
-			g.idleMode = idleOrbit
-			g.idleSince = time.Now()
-			g.orbitDwell = gibDwell()
-		}
-		return
-	}
-	if (g.stPos-g.stEnd)*g.stDir < 0 {
-		return
-	}
-	x, z := g.streetPoint()
-	axis := 1 - g.stAxis
-	along := z
-	if axis == 0 {
-		along = x
-	}
-	dir, ok := g.pickDir(along)
-	if g.stLegs <= 1 || g.stAtExit || !ok {
-		g.beginStreetExit()
-		return
-	}
-	g.stLegs--
-	g.startLeg(x, z, axis, dir)
 }
 
 func clampF(v, lo, hi float64) float64 { return math.Max(lo, math.Min(hi, v)) }

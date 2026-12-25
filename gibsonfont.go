@@ -25,6 +25,7 @@ const (
 	nGlyphs = 64 + glyphIcons
 
 	towerTextCap = 120
+	towerNames   = 24
 )
 
 var iconBitmaps = [glyphIcons][glyphH]string{
@@ -137,15 +138,15 @@ func towerText(dir string, t tower) string {
 		b.Reset()
 		b.WriteString("UPLINK » " + filepath.Dir(dir) + " ")
 	case kindDir:
-		if des, err := os.ReadDir(full); err == nil {
-			for i, de := range des {
-				if i >= 24 || b.Len() > towerTextCap*2 {
+		if names, err := firstNames(full, towerNames); err == nil {
+			for _, name := range names {
+				if b.Len() > towerTextCap*2 {
 					break
 				}
-				b.WriteString(de.Name())
+				b.WriteString(name)
 				b.WriteString(" · ")
 			}
-			if len(des) == 0 {
+			if len(names) == 0 {
 				b.WriteString("EMPTY SECTOR")
 			}
 		} else {
@@ -156,7 +157,7 @@ func towerText(dir string, t tower) string {
 			b.WriteString("-> " + tgt)
 		}
 	default:
-		if !t.ent.mode.IsRegular() { // reading a FIFO/device could block the session goroutine
+		if !t.ent.mode.IsRegular() {
 			b.WriteString("SPECIAL NODE")
 			break
 		}
@@ -198,19 +199,16 @@ func towerGlyphs(dir string, t tower) []byte {
 	return g
 }
 
-func packTowerText(dir string, towers []tower) (words []uint32, off, length []int) {
-	var bytes []byte
-	off = make([]int, len(towers))
-	length = make([]int, len(towers))
+func packTowerText(dir string, towers []tower) (glyphs, off, length []float32) {
+	off = make([]float32, len(towers))
+	length = make([]float32, len(towers))
 	for i, t := range towers {
 		g := towerGlyphs(dir, t)
-		off[i] = len(bytes)
-		length[i] = len(g)
-		bytes = append(bytes, g...)
-	}
-	words = make([]uint32, (len(bytes)+3)/4)
-	for i, by := range bytes {
-		words[i/4] |= uint32(by) << (8 * (i % 4))
+		off[i] = float32(len(glyphs))
+		length[i] = float32(len(g))
+		for _, code := range g {
+			glyphs = append(glyphs, float32(code))
+		}
 	}
 	return
 }
@@ -227,22 +225,6 @@ func glslUints(ws []uint32) (int, string) {
 			v = ws[i]
 		}
 		fmt.Fprintf(&sb, "%du", v)
-	}
-	return n, sb.String()
-}
-
-func glslInts(vs []int) (int, string) {
-	n := max(len(vs), 1)
-	var sb strings.Builder
-	for i := 0; i < n; i++ {
-		if i > 0 {
-			sb.WriteString(", ")
-		}
-		v := 0
-		if i < len(vs) {
-			v = vs[i]
-		}
-		fmt.Fprintf(&sb, "%d", v)
 	}
 	return n, sb.String()
 }

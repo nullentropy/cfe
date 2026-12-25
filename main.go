@@ -3,10 +3,13 @@ package main
 import (
 	"flag"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"cfe/sound"
 
 	caution "github.com/nullentropy/caution"
 	"github.com/nullentropy/caution/native"
@@ -46,6 +49,7 @@ func main() {
 	flag.Parse()
 
 	caution.ServeClient()
+	http.Handle(sound.Path, sound.Handler())
 
 	if *serve && *shot == "" && !native.InBundle() {
 		log.Printf("cfe on %s", *addr)

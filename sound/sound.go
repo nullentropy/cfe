@@ -1,12 +1,11 @@
 package sound
 
 import (
-	"encoding/base64"
 	"encoding/binary"
 	"math"
 	"math/rand"
-	"os"
-	"path/filepath"
+	"net/http"
+	"strings"
 	"sync"
 )
 
@@ -14,71 +13,52 @@ const sr = 48000
 
 const loopSecs = 8.0
 
-type bank struct {
-	wav map[string][]byte
-	uri map[string]string
+const Path = "/sounds/"
+
+var clips = map[string]func() []byte{
+	"ambient": sync.OnceValue(func() []byte { return encodeWAV(genAmbient()) }),
+	"select":  sync.OnceValue(func() []byte { return encodeWAV(genBlip([]float64{659.25, 987.75}, 0.045, 2, 0.42)) }),
+	"press":   sync.OnceValue(func() []byte { return encodeWAV(genBlip([]float64{440}, 0.06, 3, 0.46)) }),
+	"tick":    sync.OnceValue(func() []byte { return encodeWAV(genTick()) }),
+	"open":    sync.OnceValue(func() []byte { return encodeWAV(genBlip([]float64{523.25, 784}, 0.06, 2, 0.4)) }),
+	"close":   sync.OnceValue(func() []byte { return encodeWAV(genBlip([]float64{784, 523.25}, 0.06, 2, 0.4)) }),
+	"type":    sync.OnceValue(func() []byte { return encodeWAV(genTap(180, 0.09)) }),
 }
 
-var built = sync.OnceValue(build)
-
-func build() *bank {
-	wav := map[string][]byte{
-		"ambient": encodeWAV(genAmbient()),
-		"select":  encodeWAV(genBlip([]float64{659.25, 987.75}, 0.045, 2, 0.42)),
-		"press":   encodeWAV(genBlip([]float64{440}, 0.06, 3, 0.46)),
-		"tick":    encodeWAV(genTick()),
-		"open":    encodeWAV(genBlip([]float64{523.25, 784}, 0.06, 2, 0.4)),
-		"close":   encodeWAV(genBlip([]float64{784, 523.25}, 0.06, 2, 0.4)),
-		"type":    encodeWAV(genTap(180, 0.09)),
-	}
-	uri := make(map[string]string, len(wav))
-	for k, v := range wav {
-		uri[k] = "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(v)
-	}
-	return &bank{wav: wav, uri: uri}
+func Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name, isWAV := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, Path), ".wav")
+		clip, ok := clips[name]
+		if !isWAV || !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/wav")
+		_, _ = w.Write(clip())
+	})
 }
 
-func (b *bank) at(name string) string { return b.uri[name] }
+func url(name string) string { return Path + name + ".wav" }
 
-func Warm() { built() }
-
-func writeFile(dir, name string, data []byte) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, name), data, 0o644)
-}
-
-func Ambient() string { return built().at("ambient") }
+func Ambient() string { return url("ambient") }
 
 func Gestures() map[string]string {
-	b := built()
 	return map[string]string{
-		"press":  b.at("press"),
-		"select": b.at("select"),
-		"toggle": b.at("tick"),
-		"open":   b.at("open"),
-		"close":  b.at("close"),
-		"type":   b.at("type"),
+		"press":  url("press"),
+		"select": url("select"),
+		"toggle": url("tick"),
+		"open":   url("open"),
+		"close":  url("close"),
+		"type":   url("type"),
 	}
 }
 
 func Preload() []string {
-	b := built()
 	return []string{
-		b.at("ambient"),
-		b.at("select"), b.at("press"), b.at("tick"), b.at("open"),
-		b.at("close"), b.at("type"),
+		url("ambient"),
+		url("select"), url("press"), url("tick"), url("open"),
+		url("close"), url("type"),
 	}
-}
-
-func Dump(dir string) error {
-	for name, data := range built().wav {
-		if err := writeFile(dir, name+".wav", data); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func genAmbient() []float32 {
